@@ -568,3 +568,58 @@ Port 侧：
   新上游代码已核对）；SDK package version 仍 `0.1.0`，port
   `package.json` 不变。
 - VERSION：`0.6.0.16-linux.13`。
+
+## 2026-11-30（每日同步）：linux.14——上游 release/v2.3.0 分支头 ff32478（2026-11-30，dev 合并 + 快照首行精简）
+
+上游判定：最新 v\* tag 仍为 `v2.2.1`（`f499162`，2026-11-16）；`origin/main`
+HEAD 仍为 `56589ea8`（2026-11-26，docs 英文化），均不新于基线；
+`origin/dev` HEAD 前进到 `b692ba1`（2026-11-26，PR #814），自 11-27 起未动。
+`origin/release/v2.3.0` 分支头前进到 `ff32478`（2026-11-30 02:31），是基线
+`82c29f5` 的直系后继（merge-base 即 `82c29f5`，在其之上新增 25 个提交：
+dev 合并 `09f363e` + 13 个 11-30 提交），尚无 v2.3.0 tag。main 线仍不是
+目标：`82c29f5` 不是 main 的祖先，同步到 main 会倒退（删 round-status 等
+v2.3.0 工作），判定逻辑与 11-27/28/29 相同。
+
+上游变化（SDK，`package/ego-browser` 39 文件、+1191/-789 行）：
+- `snapshot-result.ts`：快照首行从 `[p1 "…" | space "…"：1 managed …]`
+  精简为只剩它所展示的 Page（`[p1 "…"]`，Page budget 将耗尽时仍保留
+  `| budget 7/8` 警告）；删除 `validateSnapshotLocator` /
+  `sanitizeSnapshotLocators`，stable locator 不再二次校验、按浏览器
+  宣称原样透传（PR #813 / ca6d388）。
+- `round-status.ts`：刷新超时/失败不再只记 `unknown`，改记失败原因
+  （`round status deadline reached` / `status check failed` / `status not
+  verified before exit`），状态行 `unknown` 时附原因与
+  `check listTaskSpaces()` 提示（4ccfaa4）。
+- `page-actions.ts`：`label` 选项放开给非指针动作（goto/reload/fill/
+  selectOption/focus/press/mouse.down/mouse.up 等不再因未知选项中途拒
+  绝）；wheel 慢确认（>200ms）或超时即回退到 `DOM.scrollIntoViewIfNeeded`
+  而不是继续空转（8ac2dd4）。
+- `page-model.ts`：报错信息里的 task space id 改用
+  `taskSpaceLocatorText`（含标签）；`page-ledger.ts` / `native-gate.ts` /
+  `helpers.ts` / `ego-errors.ts` / `update-notice.ts` 仅文案与 "ego lite"
+  写法统一，无行为变化；`runtimeInstanceId` 仍从 ppid 派生，签名未变。
+- `page-ref-registry.ts`：新增 13 行；`public-api-schema.ts`：
+  schema 测试 +35 行。无新公共 API。
+- `skill-body/SKILL.md`：usage guide 重写（be90fdc），label 规则删除、
+  绝对路径规则只在脚本引入处声明一次、恢复建议移入运行时错误；
+  `plugins/` 打包只含 Git 跟踪的 Skill 文件、排除 `.DS_Store`。
+- e2e fixture：cross-site iframe 改由 `ego-e2e.localhost` 子域提供
+  （73190fe），与已打开 tab 不共享进程；suite 自身设置不再进共享
+  SDK 进程（309ee95）。
+
+Port 侧：
+- 两处 Linux 补丁在新源码逐字重打（`page-ledger.ts` 的
+  `EGO_BROWSER_INSTANCE_ID` 优先分支，上游仍从 ppid 派生，未变；
+  `browser-runtime.ts` 的 `enableEgoAutomation()` masking 回退），
+  bundle 已核对含双补丁与新上游代码（round-status refreshFailures、
+  快照首行精简）。
+- 上游单测 `npm test` 720/721 通过（linux.13 时为 712/712，+8 为新
+  PR 测试；唯一失败 `real-browser-fixture.test.mjs` 是沙盒环境问题，
+  非回归：新 fixture 用 `ego-e2e.localhost` 子域，沙盒 DNS 把它解析到
+  198.18.197.187 且拦截 TCP，Node fetch 拿不到；旧 worktree 同测试
+  （`http://localhost` 时代）仍 1/1 通过；Chromium 自身把 `*.localhost`
+  解析为回环，不受影响，见下 e2e 实测）。
+- `vendor/ego-browser/` 从新 worktree 构建全量同步；SDK package version
+  仍 `0.1.0`，port `package.json` 不变。绑定层无需改动（`src/*.js` 未动；
+  快照首行是 CLI/SDK 输出文本，port 的 e2e 不断言旧格式）。
+- VERSION：`0.6.0.16-linux.14`。

@@ -169,8 +169,8 @@ function pageKey(spaceId, targetId) {
 const REFRESH_TIMEOUT_MS = 1_500;
 const touched = new Map();
 const statuses = new Map();
-/** Spaces whose refresh timed out: their status stays `unknown`. */
-const expired = new Set();
+/** A failed final check freezes the status and explains why it is unknown. */
+const refreshFailures = new Map();
 /**
  * Record that the script operated this space. The latest handle's refresher
  * wins, so a space claimed again in the same round reports the new handle.
@@ -180,7 +180,7 @@ function touchRoundSpace(spaceId, name, refresh) {
 }
 /** Cache the latest known status; the exit path cannot read the browser. */
 function recordRoundSpaceStatus(spaceId, status) {
-    if (expired.has(spaceId))
+    if (refreshFailures.has(spaceId))
         return;
     statuses.set(spaceId, status);
 }
@@ -191,7 +191,7 @@ function recordRoundSpaceStatus(spaceId, status) {
  */
 function forgetRoundSpaceStatus(spaceId) {
     statuses.delete(spaceId);
-    expired.delete(spaceId);
+    refreshFailures.delete(spaceId);
 }
 /** Update a cached ready Page list after a Page was opened in this round. */
 function addRoundStatusPage(spaceId, page) {
@@ -226,19 +226,23 @@ async function refreshRoundStatus(timeoutMs = REFRESH_TIMEOUT_MS) {
     const deadline = Date.now() + timeoutMs;
     for (const [spaceId, space] of pending) {
         const remaining = deadline - Date.now();
-        const unknown = { state: "unknown", pages: null };
         const controller = new AbortController();
-        let status = unknown;
+        // An exhausted shared deadline also means no more time to check this space.
+        let status;
+        let checkFailed = false;
         if (remaining > 0) {
-            status = await withTimeout(space.refresh(controller.signal), remaining).catch(() => unknown);
+            try {
+                status = await withTimeout(space.refresh(controller.signal), remaining);
+            }
+            catch {
+                checkFailed = true;
+            }
         }
-        if (status === unknown) {
-            // Stop the refresher between operations and keep any late result from
-            // replacing what the output already reported.
+        if (!status) {
             controller.abort();
-            expired.add(spaceId);
+            refreshFailures.set(spaceId, checkFailed ? "status check failed" : "round status deadline reached");
         }
-        statuses.set(spaceId, status);
+        statuses.set(spaceId, status ?? { state: "unknown", pages: null });
     }
 }
 /** Whether a round-end refresh has anything to read. */
@@ -262,6 +266,12 @@ function formatRoundStatus(notices) {
     const folded = new Set();
     const parts = [...touched].map(([spaceId, space]) => {
         const status = statuses.get(spaceId) ?? { state: "unknown", pages: null };
+        const head = `${spaceId} ${JSON.stringify(space.name)} ${status.state}`;
+        if (status.state === "unknown") {
+            // The SDK can reach synchronous exit without a completed final check.
+            const reason = refreshFailures.get(spaceId) ?? "status not verified before exit";
+            return `${head} (${reason}, check listTaskSpaces())`;
+        }
         const pages = (status.pages ?? []).map((page) => {
             const notice = noticeByTarget.get(noticeKey(spaceId, page.targetId));
             if (notice)
@@ -269,7 +279,6 @@ function formatRoundStatus(notices) {
             const tags = pageTags(page, notice);
             return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
         });
-        const head = `${spaceId} ${JSON.stringify(space.name)} ${status.state}`;
         return pages.length > 0 ? `${head}: ${pages.join(", ")}` : head;
     });
     return {
@@ -281,7 +290,7 @@ function formatRoundStatus(notices) {
 function resetRoundStatus() {
     touched.clear();
     statuses.clear();
-    expired.clear();
+    refreshFailures.clear();
 }
 /** Ledger-label order: p2 before p10. */
 function sortPages(pages) {
@@ -307,8 +316,8 @@ function withTimeout(promise, timeoutMs) {
     let timer;
     // The timer is deliberately not unref'd: on the SDK path it keeps the event
     // loop alive while `beforeExit` waits for the refresh.
-    const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("round status timed out")), timeoutMs);
+    const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
     });
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -508,7 +517,7 @@ const EGO_ERROR_MESSAGES = {
         "This task space is no longer assigned to the agent: its task has ended, either through task.finish() or by the user, so browser commands are paused.",
         "This is a hard stop, not an obstacle to route around — do not retry and do not take ownership back on your own. takeOverTaskSpace() cannot resume an ended task.",
         "Wait until the user explicitly asks you to continue in this space, then claim it and resume:",
-        "  const task = await claimTaskSpace(spaceId)",
+        "  const task = await claimTaskSpace(name)",
         "",
         `Offer the user choices like "Continue" or "Done" if your harness supports it; otherwise tell them: "This task has ended and the space is yours. Reply 'continue' if you want me to resume in it."`,
     ].join("\n"),
@@ -516,7 +525,7 @@ const EGO_ERROR_MESSAGES = {
         "Control of this task space is with the user, either through task.handOff() or a takeover in the browser, so browser commands are paused.",
         "This is a hard stop, not an obstacle to route around — do not retry and do not take control back on your own.",
         "Wait until the user explicitly asks you to continue, then take control back and resume:",
-        "  const task = await takeOverTaskSpace(spaceId)",
+        "  const task = await takeOverTaskSpace(name)",
         "",
         `Offer the user choices like "Continue" or "Finish task" if your harness supports it; otherwise tell them: "You now control this task space. Reply 'continue' when ready and I will resume."`,
     ].join("\n"),
@@ -549,7 +558,7 @@ function userPromptGuidance(firstLine) {
     return [
         firstLine,
         "The user now controls this task space. Wait for the user to handle the prompt.",
-        "Resume only after the user confirms, using takeOverTaskSpace(spaceId).",
+        "Resume only after the user confirms, using takeOverTaskSpace(name).",
     ].join("\n");
 }
 /** Type guard for codes this build knows about. */
@@ -7042,12 +7051,12 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "claimTaskSpace",
-        signature: "await claimTaskSpace(spaceId)",
+        signature: "await claimTaskSpace(nameOrId)",
         summary: "Claim a user-owned or inactive space after user approval and return TaskSpace.",
     },
     {
         name: "takeOverTaskSpace",
-        signature: "await takeOverTaskSpace(spaceId)",
+        signature: "await takeOverTaskSpace(nameOrId)",
         summary: "Resume an Agent-owned space after user approval and return TaskSpace.",
     },
     {
@@ -7140,6 +7149,7 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "Page.goto",
+        ignoresLabel: true,
         signature: "await page.goto(url, { referer?, timeout?, waitUntil? })",
         summary: "Navigate this Page in place. Timeout errors report whether the new document committed, plus its URL and readyState when available. A navigation that has not committed by the timeout is stopped so the Page stays usable on its previous document.",
         options: {
@@ -7150,6 +7160,7 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "Page.reload",
+        ignoresLabel: true,
         signature: "await page.reload({ timeout?, waitUntil? })",
         summary: "Reload this Page and wait for the selected navigation state. A reload that has not committed by the timeout is stopped so the Page stays usable on its previous document.",
         options: {
@@ -7390,6 +7401,7 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "Page.fill",
+        ignoresLabel: true,
         signature: "await page.fill(selector, value, { clearFirst?, timeout? })",
         summary: "Fill the selected field, its editing host, or its unique fillable descendant, then confirm editing took effect.",
         options: {
@@ -7399,18 +7411,21 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "Page.selectOption",
+        ignoresLabel: true,
         signature: "await page.selectOption(selector, valueOrValues, { timeout? })",
         summary: "Select by a value-or-label string or { value?, label?, index? }; arrays select multiple options, while null or [] clears the selection. The select must be enabled, but disabled options remain programmatically selectable.",
         options: { timeout: actionTimeout },
     },
     {
         name: "Page.focus",
+        ignoresLabel: true,
         signature: "await page.focus(selector, { timeout? })",
         summary: "Focus the element, its nearest interactive ancestor, or its unique editable descendant.",
         options: { timeout: actionTimeout },
     },
     {
         name: "Page.press",
+        ignoresLabel: true,
         signature: "await page.press(selector, chord, { delay?, timeout? })",
         summary: "Focus one element and press a key or shortcut chord. Named keys are case-insensitive; single-character keys preserve case.",
         options: { delay, timeout: actionTimeout },
@@ -7463,6 +7478,7 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "Page.mouse.down",
+        ignoresLabel: true,
         signature: "await page.mouse.down({ button?, clickCount? })",
         summary: "Press a mouse button at the current Page position.",
         options: {
@@ -7472,6 +7488,7 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "Page.mouse.up",
+        ignoresLabel: true,
         signature: "await page.mouse.up({ button?, clickCount? })",
         summary: "Release a mouse button at the current Page position.",
         options: {
@@ -7497,12 +7514,14 @@ const PUBLIC_API_SCHEMA = [
     },
     {
         name: "Page.keyboard.press",
+        ignoresLabel: true,
         signature: "await page.keyboard.press(chord, { delay? })",
         summary: "Press and release a key or portable shortcut chord. Named keys are case-insensitive; single-character keys preserve case.",
         options: { delay },
     },
     {
         name: "Page.keyboard.type",
+        ignoresLabel: true,
         signature: "await page.keyboard.type(text, { delay? })",
         summary: "Type text using physical keys where possible.",
         options: { delay },
@@ -7534,6 +7553,8 @@ function validatePublicApiOptions(name, value) {
     for (const [key, optionValue] of Object.entries(value)) {
         const specification = entry.options[key];
         if (!specification) {
+            if (key === "label" && entry.ignoresLabel)
+                continue;
             throw new TypeError(validationMessage(entry, `${displayName(name)} received unknown option: ${key}`));
         }
         if (optionValue === undefined)
@@ -8048,7 +8069,7 @@ const OOPIF_AUTO_ATTACH_PARAMS = {
     autoAttach: true,
     waitForDebuggerOnStart: true,
     flatten: true,
-    // Ego Lite can pause an excluded related target (dedicated worker,
+    // ego lite can pause an excluded related target (dedicated worker,
     // AudioWorklet, ...) without attaching it, leaving no session through which
     // the harness can resume it. Attach every type; the attach handler resumes
     // and detaches everything except iframes.
@@ -8972,7 +8993,7 @@ function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
     return interception;
 }
 /**
- * Turn on Ego Lite's automation hooks for one renderer session. They keep the
+ * Turn on ego lite's automation hooks for one renderer session. They keep the
  * session's Runtime domain from reporting console messages and capturing call
  * stacks, both of which pages can observe to detect CDP automation. The
  * browser keeps the flag across renderer swaps, so it is sent once per session
@@ -9260,7 +9281,7 @@ function recordNetworkEvent(targetId, target, data) {
 // response. The callback carries no request id, so task-level failures reject
 // every pending request. User-control failures first probe the native task state:
 // the CDP callback does not carry the permission reason, while ordinary native
-// calls may do so on newer Ego Lite builds.
+// calls may do so on newer ego lite builds.
 function handleSendError(message, error_code) {
     if (pending.size === 0)
         return;
@@ -12284,63 +12305,11 @@ function renderSnapshotTree(nodes, depth = 0, output = []) {
     }
     return output;
 }
-/** Omit invalid native stable locators while retaining their short-lived refs. */
-async function sanitizeSnapshotLocators(result, validator) {
-    if (!Array.isArray(result?.refs))
-        return result;
-    const invalidLocators = new Map();
-    for (const ref of result.refs) {
-        const locator = ref?.loc;
-        if (typeof locator !== "string" ||
-            locator === "unstable" ||
-            locator === "ambiguous") {
-            continue;
-        }
-        if (await validator(ref))
-            continue;
-        delete ref.loc;
-        const refId = ref.refId ?? ref.backendNodeId;
-        if (refId !== undefined) {
-            const refLocators = invalidLocators.get(String(refId)) ?? new Set();
-            refLocators.add(locator);
-            invalidLocators.set(String(refId), refLocators);
-        }
-    }
-    if (typeof result.content === "string" && invalidLocators.size > 0) {
-        result.content = omitSnapshotLocators(result.content, invalidLocators);
-    }
-    return result;
-}
-function omitSnapshotLocators(content, invalidLocators) {
-    const newline = content.includes("\r\n") ? "\r\n" : "\n";
-    return content
-        .split(/\r?\n/)
-        .map((line) => omitSnapshotLineLocator(line, invalidLocators))
-        .join(newline);
-}
-function omitSnapshotLineLocator(text, invalidLocators) {
-    const metadataIndex = findSnapshotMetadataStart(text);
-    if (metadataIndex < 0)
-        return text;
-    const metadata = text.slice(metadataIndex);
-    if (!metadata.endsWith("]"))
-        return text;
-    const prefix = metadata.match(/^\[ref=([^,\]]+),\s*loc=/);
-    if (!prefix)
-        return text;
-    const candidates = invalidLocators.get(prefix[1]);
-    if (!candidates)
-        return text;
-    for (const locator of candidates) {
-        const locatorEnd = prefix[0].length + locator.length;
-        if (metadata.startsWith(locator, prefix[0].length) &&
-            (metadata[locatorEnd] === "," || metadata[locatorEnd] === "]")) {
-            return `${text.slice(0, metadataIndex)}[ref=${prefix[1]}${metadata.slice(locatorEnd)}`;
-        }
-    }
-    return text;
-}
-/** Preserve native frame provenance and validate stable locators for the Page API. */
+/**
+ * Preserve native frame provenance for the Page API. Stable locators are
+ * passed through as advertised: the browser prints a locator only when it
+ * matches exactly the node that produced it.
+ */
 async function preparePageSnapshotResult(services, pageSessionId, iframeSessions, result, rootContext = {}) {
     const adapter = {
         sendRaw: (method, params = {}, sessionId) => services.cdp(method, params, sessionId),
@@ -12349,8 +12318,6 @@ async function preparePageSnapshotResult(services, pageSessionId, iframeSessions
     const descendantRefIds = typeof result?.content === "string"
         ? iframeDescendantRefIds(result.content)
         : new Set();
-    const validIndexes = await validateLocatorBackendNodes(adapter, pageSessionId, iframeSessions, snapshotLocatorCandidates(refs));
-    const validRefs = new Set(refs.filter((_, index) => validIndexes.has(index)));
     await backfillSnapshotFrameIds(adapter, pageSessionId, iframeSessions, result, descendantRefIds);
     for (const ref of refs) {
         const refId = ref.refId ?? ref.backendNodeId;
@@ -12370,7 +12337,7 @@ async function preparePageSnapshotResult(services, pageSessionId, iframeSessions
             ref.frameProvenance = rootContext.frameProvenance ?? "page";
         }
     }
-    return sanitizeSnapshotLocators(result, async (ref) => validRefs.has(ref));
+    return result;
 }
 async function backfillSnapshotFrameIds(cdp, pageSessionId, iframeSessions, result, descendantRefIds) {
     if (iframeSessions.size === 0 || typeof result.content !== "string")
@@ -14991,6 +14958,10 @@ const INPUT_EVENT_DELAY_MS = 25;
 const FILL_VERIFICATION_ATTEMPTS = 5;
 const FILL_VERIFICATION_INTERVAL_MS = 50;
 const AUTO_SCROLL_ATTEMPTS = 6;
+// A renderer acknowledges a wheel event on its next frame. Several frames of
+// delay mean the page draws too slowly (a throttled Task Space, a busy main
+// thread) for a wheel motion to finish within an action's budget.
+const SLOW_WHEEL_EVENT_MS = 200;
 /** Click an element through one explicit target session and Page ref map. */
 async function clickInPage(services, sessionId, refMap, selector, options = {}, modifiers = 0, iframeSessions = new Map()) {
     assertPageSelector(selector);
@@ -15864,10 +15835,18 @@ async function resolveElementPoint(services, sessionId, objectId, options = {}) 
     return { ...pagePoint, local: point };
 }
 function wheelMotionServices(services, sessionId) {
+    let slowEvent = false;
     return {
-        dispatch: (params) => dispatchMouseEvent(services, sessionId, params),
+        dispatch: async (params) => {
+            const startedAt = services.now?.();
+            await dispatchMouseEvent(services, sessionId, params);
+            if (startedAt !== undefined &&
+                services.now() - startedAt > SLOW_WHEEL_EVENT_MS) {
+                slowEvent = true;
+            }
+        },
         sleep: services.sleep,
-        exhausted: () => actionDeadlinePassed(services),
+        exhausted: () => slowEvent || actionDeadlinePassed(services),
     };
 }
 function actionDeadlinePassed(services) {
@@ -15893,14 +15872,28 @@ function sameWheelRequest(a, b) {
  * target exactly where it was, the next request is identical, and the loop
  * falls back once to `DOM.scrollIntoViewIfNeeded` (which bypasses a site's
  * patched `Element.prototype.scrollIntoView`) instead of repeating a motion
- * that already proved ineffective. The action deadline is checked before
- * every motion and inside it so a slow wheel handler cannot run the action
- * far past its timeout.
+ * that already proved ineffective. A motion cut short, by a slowly
+ * acknowledged wheel event or by the action deadline, falls back the same
+ * way, so a page that cannot follow wheel input still gets scrolled. The
+ * action deadline is checked before every motion and inside it so a slow
+ * wheel handler cannot run the action far past its timeout.
  */
 async function bringIntoView(services, sessionId, objectId, input) {
     const notVisible = () => new ElementResolutionError(`${input.actionName} failed: ${input.subject} is not visible in the viewport`, "transient");
     let previous;
     let fellBack = false;
+    const fallBack = async () => {
+        if (fellBack)
+            throw notVisible();
+        fellBack = true;
+        previous = undefined;
+        try {
+            await services.cdp("DOM.scrollIntoViewIfNeeded", { objectId }, sessionId);
+        }
+        catch {
+            throw notVisible();
+        }
+    };
     for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
         const result = await input.evaluate();
         if (typeof result?.error === "string") {
@@ -15918,21 +15911,12 @@ async function bringIntoView(services, sessionId, objectId, input) {
             throw notVisible();
         }
         if (previous && sameWheelRequest(previous, scroll)) {
-            if (fellBack)
-                throw notVisible();
-            fellBack = true;
-            previous = undefined;
-            try {
-                await services.cdp("DOM.scrollIntoViewIfNeeded", { objectId }, sessionId);
-            }
-            catch {
-                throw notVisible();
-            }
+            await fallBack();
             continue;
         }
         previous = scroll;
         if (!(await input.wheel(scroll)))
-            throw notVisible();
+            await fallBack();
     }
     throw notVisible();
 }
@@ -17708,7 +17692,7 @@ async function stopPendingNavigation(services, sessionId, navigation, previousFr
  */
 function pendingNavigationNote(what, outcome, retry) {
     if (outcome === "stopped") {
-        return `; ${what} had not committed and was stopped, so the Page still shows its previous document. Retry ${retry} with a longer timeout, or continue on a new Page from task.newPage().`;
+        return `; ${what} had not committed and was stopped, so the Page still shows its previous document. Retry ${retry} with a longer timeout.`;
     }
     if (outcome === "committed") {
         return `; ${what} committed at the deadline but its loading was stopped. Call page.reload({ timeout }) if the rest of the document is required.`;
@@ -18016,7 +18000,7 @@ function cdpAdapter(services) {
 }
 
 /**
- * Orders native operations that rely on Ego Lite's process-wide selected task
+ * Orders native operations that rely on ego lite's process-wide selected task
  * space. The selected space cannot change while any operation that selected it
  * is still in flight: a lease on one space lasts until its last holder ends.
  *
@@ -18217,6 +18201,7 @@ function withPage(page, operation, options = {}) {
 }
 
 const MAX_INVALIDATED_REFS_PER_TARGET = 10_000;
+const MAX_SUPERSEDED_REFS_PER_TARGET = 500;
 /** Public Page refs retain node identity even when native snapshot ids restart. */
 class PageRefRegistry {
     #targets = new Map();
@@ -18249,11 +18234,21 @@ class PageRefRegistry {
         const state = this.#states.get(targetId);
         if (!state)
             return;
+        const superseded = new Set();
         for (const ref of state.refs) {
             if (!ref.documentId ||
                 ref.documentId !== pageRefDocumentId(ref, documents)) {
                 ref.active = false;
+                superseded.add(ref);
             }
+        }
+        // Identity includes the document, so a superseded document's refs can never
+        // be revived; they only serve as "Stale ref" tombstones. Keeping every one
+        // makes each later snapshot load, rebuild and persist them all, so only the
+        // most recently published ones are kept. `nextRef` still never goes back.
+        let excess = superseded.size - MAX_SUPERSEDED_REFS_PER_TARGET;
+        if (excess > 0) {
+            state.refs = state.refs.filter((ref) => !(superseded.has(ref) && excess-- > 0));
         }
         this.#rebuild(targetId);
     }
@@ -18416,7 +18411,7 @@ class LedgerLockedError extends Error {
         this.name = "LedgerLockedError";
     }
 }
-/** Stable across Agent rounds and Node-service restarts in one Ego Lite run. */
+/** Stable across Agent rounds and Node-service restarts in one ego lite run. */
 function runtimeInstanceId(parentPid = process.ppid) {
     // Linux port: ego-browser nodejs runs each script in its own short-lived
     // Node process (there is no in-browser Node host), so process.ppid is not
@@ -18429,7 +18424,7 @@ function runtimeInstanceId(parentPid = process.ppid) {
 }
 /**
  * Stores durable page labels in one JSON document per task space and browser
- * instance. Space ids restart at 1 in every Ego Lite instance, so concurrent
+ * instance. Space ids restart at 1 in every ego lite instance, so concurrent
  * instances sharing the state directory must not share a file.
  *
  * Every write creates a new numbered version (`space-<id>@<instance>.<n>.json`)
@@ -19546,7 +19541,7 @@ function createTaskSpaceHandle(descriptor, overrides = {}) {
     if (!descriptor || !Number.isInteger(descriptor.id)) {
         throw new TypeError("TaskSpace requires a numeric id");
     }
-    // Ego Lite imports the SDK before it evaluates the submitted script. Resolve
+    // ego lite imports the SDK before it evaluates the submitted script. Resolve
     // environment-backed settings lazily so SDK callers can configure a round
     // before their first taskSpace() call.
     defaultLedger ||= new PageLedgerStore({
@@ -19970,13 +19965,13 @@ class TaskSpace {
             return error;
         }
         if (this.#finished) {
-            return new Error(`${error.message}. Task space ${this.id} already finished, which ended its Page labels; do not use Pages after task.finish()`, { cause: error });
+            return new Error(`${error.message}. Task space ${taskSpaceLocatorText(this)} already finished, which ended its Page labels; do not use Pages after task.finish()`, { cause: error });
         }
         if (this.ownership !== "agent") {
-            return new Error(`${error.message}. Task space ${this.id} is owned by the user; claim it with claimTaskSpace(${this.id}) before using its Pages, and only when the user continues this task`, { cause: error });
+            return new Error(`${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`, { cause: error });
         }
         const labels = Object.keys((await this.#services.ledger.read(this.id)).pages);
-        return new Error(`${error.message}. Managed Pages in task space ${this.id}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`, { cause: error });
+        return new Error(`${error.message}. Managed Pages in task space ${taskSpaceLocatorText(this)}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`, { cause: error });
     }
     /** Send a Target or Browser domain command within this selected space. */
     async cdp(method, params = {}, options = {}) {
@@ -20021,7 +20016,7 @@ class TaskSpace {
             if (!label) {
                 throw new Error(this.ownership === "agent"
                     ? `tab ${targetId} is the SDK's blank anchor tab, not a Page; create one with await task.newPage()`
-                    : `task space ${this.id} is not under Agent control, so its tabs are not Pages yet`);
+                    : `task space ${taskSpaceLocatorText(this)} is not under Agent control, so its tabs are not Pages yet`);
             }
             if (options.as !== undefined && options.as !== label) {
                 // An alias must never shadow a real label: finish() and task.page()
@@ -20083,7 +20078,7 @@ class TaskSpace {
             }
             catch (error) {
                 // A tab without a committed label cannot be returned safely. Close it
-                // only when createTab produced a new target. Ego Lite may reuse a blank
+                // only when createTab produced a new target. ego lite may reuse a blank
                 // anchor tab; closing a pre-existing target on a ledger error could
                 // destroy a page the runtime does not own.
                 if (!existedBeforeCreate) {
@@ -20344,7 +20339,6 @@ class Page {
     keyboard;
     #task;
     #services;
-    #spaceName;
     #targetId;
     #openedBy;
     #pendingFileChooser;
@@ -20354,7 +20348,6 @@ class Page {
         this.label = label;
         this.spaceId = task.id;
         this.#task = task;
-        this.#spaceName = task.name;
         this.#services = services;
         this.#targetId = entry?.targetId;
         this.#openedBy = entry?.openedBy;
@@ -20475,9 +20468,11 @@ class Page {
                     // The subtree root is a node of the document the refs were taken
                     // from. Once that document is gone, a retry would capture whatever
                     // node now carries its backend id, so the root is stale instead.
+                    // Superseded refs may be pruned outright, so a root that is no
+                    // longer active is stale too, not only one kept as a tombstone.
                     const registry = this.#services.pageRefs;
                     registry.invalidateChangedDocuments(page.targetId, documents);
-                    if (registry.isInvalidated(page.targetId, rootRefId)) {
+                    if (!registry.forTarget(page.targetId).get(rootRefId)) {
                         throw new ElementResolutionError(`Stale ref: @${rootRefId}; take a new snapshot`, "permanent");
                     }
                 }
@@ -20952,7 +20947,7 @@ class Page {
                 throw new Error(`page ${this.label} was closed`);
             }
             if (tabs.length <= 1) {
-                // Ego Lite destroys a task space when its last tab closes, so open a
+                // ego lite destroys a task space when its last tab closes, so open a
                 // blank anchor first. It is SDK-owned: recording it as an agent-origin
                 // unmanaged tab keeps reconcile from adopting it as a managed Page and
                 // lets finish() close it instead of protecting it as a user tab.
@@ -20989,7 +20984,7 @@ class Page {
     }
     async #resolve() {
         if (this.#task[finishedTaskToken]) {
-            throw new Error(`page ${this.label}: task space ${this.spaceId} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`);
+            throw new Error(`page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`);
         }
         this.#task[touchRoundToken]();
         const entry = await this.#services.ledger
@@ -21503,7 +21498,7 @@ class Page {
             described.message =
                 `${head}, but it still answers JavaScript (document.readyState is "${readyState}"), so no navigation is pending and nothing was stopped. ` +
                     (error.method === "Page.captureScreenshot"
-                        ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry; page.snapshot() and page.evaluate() work meanwhile."
+                        ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry at most once; page.snapshot() and page.evaluate() work meanwhile, and page.evaluate() can read a canvas through canvas.toDataURL('image/png')."
                         : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
             return described;
         }
@@ -21525,7 +21520,7 @@ class Page {
             described.message =
                 `${head}: a main-frame navigation had started but not committed. ` +
                     `It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}. ` +
-                    "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().";
+                    "Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.";
         }
         return described;
     }
@@ -21630,13 +21625,11 @@ class Page {
                 currentTargetId: page.targetId,
                 ledger,
                 pageBudget: this.#services.pageBudget,
-                spaceId: this.spaceId,
-                spaceName: this.#spaceName,
                 tabs,
             });
         }
         catch {
-            return `[${this.label} | space ${JSON.stringify(this.#spaceName)}(${this.spaceId})]`;
+            return `[${this.label}]`;
         }
     }
     async #activate(targetId) {
@@ -21676,24 +21669,20 @@ function pageSnapshotOptionsError(message) {
     const signature = publicApiEntry("Page.snapshot")?.signature;
     return new TypeError(`${message}. Expected: ${signature}`);
 }
+/**
+ * First line of a snapshot: which Page it shows. The space and its other
+ * Pages are in the round status line, so only a Page budget that is about to
+ * run out is added here, where the script can still reuse a Page instead of
+ * failing on newPage().
+ */
 function snapshotSourceHeader(input) {
-    const tabsByTarget = new Map(input.tabs.map((tab) => [tab.targetId, tab]));
-    const managedTargets = new Set(Object.values(input.ledger.pages).map((page) => page.targetId));
-    const current = tabsByTarget.get(input.currentTargetId);
-    const currentTitle = compactPageTitle(current?.title || current?.url || "untitled");
-    const pages = Object.entries(input.ledger.pages).map(([label, page]) => {
-        const tab = tabsByTarget.get(page.targetId);
-        const title = compactPageTitle(tab?.title || tab?.url || "untitled");
-        return `${label}${page.targetId === input.currentTargetId ? "*" : ""} ${JSON.stringify(title)}`;
-    });
-    const untracked = input.tabs.filter((tab) => !managedTargets.has(tab.targetId)).length;
-    const managed = pages.length;
+    const current = input.tabs.find((tab) => tab.targetId === input.currentTargetId);
+    const title = compactPageTitle(current?.title || current?.url || "untitled");
     const budgeted = budgetedPageCount(input.ledger);
     const budget = budgeted >= input.pageBudget - 1
         ? ` | budget ${budgeted}/${input.pageBudget}`
         : "";
-    const inventory = pages.length > 0 ? ` — ${pages.join(", ")}` : "";
-    return `[${input.currentLabel} ${JSON.stringify(currentTitle)} | space ${JSON.stringify(input.spaceName)}(${input.spaceId}): ${managed} managed, ${untracked} untracked${inventory}${budget}]`;
+    return `[${input.currentLabel} ${JSON.stringify(title)}${budget}]`;
 }
 async function evaluateInSession(services, sessionId, expression, hasArgument, serializedArgument, timeoutMs, executionTimeoutMs) {
     const startedAt = services.now();
@@ -21815,7 +21804,7 @@ function normalizeProtocolExecutionTimeout(error, elapsedMs, timeoutMs) {
     return error;
 }
 function evaluationExecutionDeadlineError(apiName, timeoutMs) {
-    return new PageEvaluationTimeoutError(`${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects.`, {
+    return new PageEvaluationTimeoutError(`${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`, {
         timeoutMs,
         executionStopped: true,
         mayHaveLateEffects: true,
@@ -21842,7 +21831,7 @@ async function recoverPageEvaluationTimeout(services, sessionId, apiName, timeou
     }
     if (terminationSent &&
         (await pageEvaluationHealthProbe(services, sessionId))) {
-        return new PageEvaluationTimeoutError(`${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects.`, {
+        return new PageEvaluationTimeoutError(`${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`, {
             timeoutMs,
             executionStopped: true,
             mayHaveLateEffects: true,
@@ -21855,7 +21844,7 @@ async function recoverPageEvaluationTimeout(services, sessionId, apiName, timeou
     // was never confirmed stopped and may still run on the document in place.
     const recovered = await stopPendingNavigationInSession(services, sessionId);
     if (recovered !== "hung") {
-        const error = new PageEvaluationTimeoutError(`${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().`, {
+        const error = new PageEvaluationTimeoutError(`${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Reload or close the Page when that would be unsafe. Otherwise retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`, {
             timeoutMs,
             executionStopped: false,
             mayHaveLateEffects: true,
@@ -22186,9 +22175,16 @@ function pageBudgetError(task, limit, ledger, tabs) {
         "",
         ...lines,
         "",
-        `Close: await task.page('${suggestion}').close()`,
         `Reuse: await task.page('${suggestion}').goto(url)`,
+        `Close: await task.page('${suggestion}').close()`,
     ].join("\n"));
+}
+/**
+ * How error text refers to a task space: by the name the user sees in the
+ * browser, which every space locator accepts, or by id when it has no name.
+ */
+function taskSpaceLocatorText(space) {
+    return space.name ? JSON.stringify(space.name) : String(space.id);
 }
 /** Tabs still showing a blank document, such as an untouched SDK anchor. */
 function blankTabIds(tabs) {
@@ -22457,7 +22453,7 @@ function relativeSitePath(siteDir, manifestPath, label) {
 }
 
 /**
- * List Agent-owned and user-owned spaces exposed by Ego Lite.
+ * List Agent-owned and user-owned spaces exposed by ego lite.
  * Use the numeric id as the stable locator; display names may be duplicated.
  * @returns {Promise<Array<{taskId:string,id:number,name:string,createdBy?:string,ownership?:string,profileId?:string,profileName?:string,recentTabTitles?:string[]}>>}
  */
@@ -22559,7 +22555,7 @@ async function createTaskSpaceResolution(name, profileId, options = {}) {
         throw new Error("newTaskSpace returned an invalid task space");
     }
     taskSpaceNumericId(created, "newTaskSpace");
-    // The native create response currently omits ownership on some Ego Lite
+    // The native create response currently omits ownership on some ego lite
     // builds. Creation through this Agent API is itself authoritative.
     const createdByAgent = {
         ...created,
@@ -22613,8 +22609,8 @@ async function resolveTaskSpace(nameOrId, options = {}) {
         if (typeof nameOrId === "string" && existing.name === nameOrId) {
             throw buildEgoError({
                 error: [
-                    `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user (id ${existing.id}).`,
-                    `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${existing.id}).`,
+                    `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user.`,
+                    `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(nameOrId)}).`,
                     "Otherwise use a different task space name.",
                 ].join("\n"),
                 error_code: "EGO_TASK_SPACE_NAME_IN_USE",
@@ -23261,10 +23257,10 @@ async function emitUpdateNotice(runtime, emit) {
             info.currentVersion.trim().length === 0) {
             return;
         }
-        emit(`[ego-browser:notice] Ego Lite update is available ` +
+        emit(`[ego-browser:notice] ego lite update is available ` +
             `(current ${info.currentVersion.trim()}). Finish the current browser task, ` +
-            "then ask the user before running `ego-browser upgrade`; re-read the " +
-            "ego-browser Skill afterward.");
+            "then ask the user before running `ego-browser upgrade`; run " +
+            "`ego-browser skill` again afterward.");
     }
     catch {
         // An optional update hint must never fail the browser task.

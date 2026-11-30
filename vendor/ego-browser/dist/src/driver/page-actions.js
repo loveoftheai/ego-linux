@@ -129,6 +129,7 @@ const INPUT_EVENT_DELAY_MS = 25;
 const FILL_VERIFICATION_ATTEMPTS = 5;
 const FILL_VERIFICATION_INTERVAL_MS = 50;
 const AUTO_SCROLL_ATTEMPTS = 6;
+const SLOW_WHEEL_EVENT_MS = 200;
 async function clickInPage(services, sessionId, refMap, selector, options = {}, modifiers = 0, iframeSessions = /* @__PURE__ */ new Map()) {
   assertPageSelector(selector);
   const button = options.button ?? "left";
@@ -1160,10 +1161,17 @@ async function resolveElementPoint(services, sessionId, objectId, options = {}) 
   return { ...pagePoint, local: point };
 }
 function wheelMotionServices(services, sessionId) {
+  let slowEvent = false;
   return {
-    dispatch: (params) => dispatchMouseEvent(services, sessionId, params),
+    dispatch: async (params) => {
+      const startedAt = services.now?.();
+      await dispatchMouseEvent(services, sessionId, params);
+      if (startedAt !== void 0 && services.now() - startedAt > SLOW_WHEEL_EVENT_MS) {
+        slowEvent = true;
+      }
+    },
     sleep: services.sleep,
-    exhausted: () => actionDeadlinePassed(services)
+    exhausted: () => slowEvent || actionDeadlinePassed(services)
   };
 }
 function actionDeadlinePassed(services) {
@@ -1179,6 +1187,16 @@ async function bringIntoView(services, sessionId, objectId, input) {
   );
   let previous;
   let fellBack = false;
+  const fallBack = async () => {
+    if (fellBack) throw notVisible();
+    fellBack = true;
+    previous = void 0;
+    try {
+      await services.cdp("DOM.scrollIntoViewIfNeeded", { objectId }, sessionId);
+    } catch {
+      throw notVisible();
+    }
+  };
   for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
     const result = await input.evaluate();
     if (typeof result?.error === "string") {
@@ -1193,22 +1211,11 @@ async function bringIntoView(services, sessionId, objectId, input) {
       throw notVisible();
     }
     if (previous && sameWheelRequest(previous, scroll)) {
-      if (fellBack) throw notVisible();
-      fellBack = true;
-      previous = void 0;
-      try {
-        await services.cdp(
-          "DOM.scrollIntoViewIfNeeded",
-          { objectId },
-          sessionId
-        );
-      } catch {
-        throw notVisible();
-      }
+      await fallBack();
       continue;
     }
     previous = scroll;
-    if (!await input.wheel(scroll)) throw notVisible();
+    if (!await input.wheel(scroll)) await fallBack();
   }
   throw notVisible();
 }

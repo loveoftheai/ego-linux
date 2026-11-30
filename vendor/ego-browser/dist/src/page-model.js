@@ -980,13 +980,13 @@ class TaskSpace {
     }
     if (this.#finished) {
       return new Error(
-        `${error.message}. Task space ${this.id} already finished, which ended its Page labels; do not use Pages after task.finish()`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} already finished, which ended its Page labels; do not use Pages after task.finish()`,
         { cause: error }
       );
     }
     if (this.ownership !== "agent") {
       return new Error(
-        `${error.message}. Task space ${this.id} is owned by the user; claim it with claimTaskSpace(${this.id}) before using its Pages, and only when the user continues this task`,
+        `${error.message}. Task space ${taskSpaceLocatorText(this)} is owned by the user; claim it with claimTaskSpace(${taskSpaceLocatorText(this)}) before using its Pages, and only when the user continues this task`,
         { cause: error }
       );
     }
@@ -994,7 +994,7 @@ class TaskSpace {
       (await this.#services.ledger.read(this.id)).pages
     );
     return new Error(
-      `${error.message}. Managed Pages in task space ${this.id}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
+      `${error.message}. Managed Pages in task space ${taskSpaceLocatorText(this)}: ${labels.join(", ") || "none"}. task.page(label) only refers to an existing Page; create one with await task.newPage()`,
       { cause: error }
     );
   }
@@ -1046,7 +1046,7 @@ class TaskSpace {
       const label = labelForTarget(ledger, targetId);
       if (!label) {
         throw new Error(
-          this.ownership === "agent" ? `tab ${targetId} is the SDK's blank anchor tab, not a Page; create one with await task.newPage()` : `task space ${this.id} is not under Agent control, so its tabs are not Pages yet`
+          this.ownership === "agent" ? `tab ${targetId} is the SDK's blank anchor tab, not a Page; create one with await task.newPage()` : `task space ${taskSpaceLocatorText(this)} is not under Agent control, so its tabs are not Pages yet`
         );
       }
       if (options.as !== void 0 && options.as !== label) {
@@ -1364,7 +1364,6 @@ class Page {
   keyboard;
   #task;
   #services;
-  #spaceName;
   #targetId;
   #openedBy;
   #pendingFileChooser;
@@ -1374,7 +1373,6 @@ class Page {
     this.label = label;
     this.spaceId = task.id;
     this.#task = task;
-    this.#spaceName = task.name;
     this.#services = services;
     this.#targetId = entry?.targetId;
     this.#openedBy = entry?.openedBy;
@@ -1515,7 +1513,7 @@ class Page {
         if (rootRefId) {
           const registry = this.#services.pageRefs;
           registry.invalidateChangedDocuments(page.targetId, documents);
-          if (registry.isInvalidated(page.targetId, rootRefId)) {
+          if (!registry.forTarget(page.targetId).get(rootRefId)) {
             throw new ElementResolutionError(
               `Stale ref: @${rootRefId}; take a new snapshot`,
               "permanent"
@@ -2181,7 +2179,7 @@ ${overflow}`;
   async #resolve() {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
-        `page ${this.label}: task space ${this.spaceId} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`
+        `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`
       );
     }
     this.#task[touchRoundToken]();
@@ -2708,7 +2706,7 @@ ${overflow}`;
     const head = `Page ${this.label}${url ? ` (${url})` : ""} did not answer ${error.method} within ${error.waitedMs}ms`;
     const readyState = error.sessionId ? await probeRendererReadyState(this.#services, error.sessionId) : void 0;
     if (readyState !== void 0) {
-      described.message = `${head}, but it still answers JavaScript (document.readyState is "${readyState}"), so no navigation is pending and nothing was stopped. ` + (error.method === "Page.captureScreenshot" ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry; page.snapshot() and page.evaluate() work meanwhile." : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
+      described.message = `${head}, but it still answers JavaScript (document.readyState is "${readyState}"), so no navigation is pending and nothing was stopped. ` + (error.method === "Page.captureScreenshot" ? "A screenshot waits for the Page to render a frame, and it has not rendered one yet, usually because render-blocking resources such as stylesheets, fonts or synchronous scripts are still loading. Wait with page.waitForLoadState() and retry at most once; page.snapshot() and page.evaluate() work meanwhile, and page.evaluate() can read a canvas through canvas.toDataURL('image/png')." : "Retry the call once the Page has finished loading (page.waitForLoadState()), use page.snapshot() or page.evaluate() meanwhile, or continue on a new Page from task.newPage().");
       return described;
     }
     const recovered = error.sessionId ? await this.#stopPendingNavigation(error.sessionId) : "unknown";
@@ -2719,7 +2717,7 @@ ${overflow}`;
     } else {
       described.stopped = true;
       described.currentUrl = recovered.url;
-      described.message = `${head}: a main-frame navigation had started but not committed. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}. Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().`;
+      described.message = `${head}: a main-frame navigation had started but not committed. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}. Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`;
     }
     return described;
   }
@@ -2845,12 +2843,10 @@ ${overflow}`;
         currentTargetId: page.targetId,
         ledger,
         pageBudget: this.#services.pageBudget,
-        spaceId: this.spaceId,
-        spaceName: this.#spaceName,
         tabs
       });
     } catch {
-      return `[${this.label} | space ${JSON.stringify(this.#spaceName)}(${this.spaceId})]`;
+      return `[${this.label}]`;
     }
   }
   async #activate(targetId) {
@@ -2880,27 +2876,13 @@ function pageSnapshotOptionsError(message) {
   return new TypeError(`${message}. Expected: ${signature}`);
 }
 function snapshotSourceHeader(input) {
-  const tabsByTarget = new Map(input.tabs.map((tab) => [tab.targetId, tab]));
-  const managedTargets = new Set(
-    Object.values(input.ledger.pages).map((page) => page.targetId)
+  const current = input.tabs.find(
+    (tab) => tab.targetId === input.currentTargetId
   );
-  const current = tabsByTarget.get(input.currentTargetId);
-  const currentTitle = compactPageTitle(
-    current?.title || current?.url || "untitled"
-  );
-  const pages = Object.entries(input.ledger.pages).map(([label, page]) => {
-    const tab = tabsByTarget.get(page.targetId);
-    const title = compactPageTitle(tab?.title || tab?.url || "untitled");
-    return `${label}${page.targetId === input.currentTargetId ? "*" : ""} ${JSON.stringify(title)}`;
-  });
-  const untracked = input.tabs.filter(
-    (tab) => !managedTargets.has(tab.targetId)
-  ).length;
-  const managed = pages.length;
+  const title = compactPageTitle(current?.title || current?.url || "untitled");
   const budgeted = budgetedPageCount(input.ledger);
   const budget = budgeted >= input.pageBudget - 1 ? ` | budget ${budgeted}/${input.pageBudget}` : "";
-  const inventory = pages.length > 0 ? ` \u2014 ${pages.join(", ")}` : "";
-  return `[${input.currentLabel} ${JSON.stringify(currentTitle)} | space ${JSON.stringify(input.spaceName)}(${input.spaceId}): ${managed} managed, ${untracked} untracked${inventory}${budget}]`;
+  return `[${input.currentLabel} ${JSON.stringify(title)}${budget}]`;
 }
 async function evaluateInSession(services, sessionId, expression, hasArgument, serializedArgument, timeoutMs, executionTimeoutMs) {
   const startedAt = services.now();
@@ -3034,7 +3016,7 @@ function normalizeProtocolExecutionTimeout(error, elapsedMs, timeoutMs) {
 }
 function evaluationExecutionDeadlineError(apiName, timeoutMs) {
   return new PageEvaluationTimeoutError(
-    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects.`,
+    `${apiName} exceeded its ${timeoutMs}ms page-execution safety limit. The current JavaScript execution was stopped and the Page is ready for another command, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
     {
       timeoutMs,
       executionStopped: true,
@@ -3069,7 +3051,7 @@ async function recoverPageEvaluationTimeout(services, sessionId, apiName, timeou
   }
   if (terminationSent && await pageEvaluationHealthProbe(services, sessionId)) {
     return new PageEvaluationTimeoutError(
-      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects.`,
+      `${apiName} timed out after ${timeoutMs}ms and the renderer stopped responding. The current execution was stopped and the Page recovered, but work scheduled earlier may still produce late side effects. Reload or close the Page when that would be unsafe.`,
       {
         timeoutMs,
         executionStopped: true,
@@ -3081,7 +3063,7 @@ async function recoverPageEvaluationTimeout(services, sessionId, apiName, timeou
   const recovered = await stopPendingNavigationInSession(services, sessionId);
   if (recovered !== "hung") {
     const error = new PageEvaluationTimeoutError(
-      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout, or continue on a new Page from task.newPage().`,
+      `${apiName}${label ? ` on Page ${label}` : ""} timed out after ${timeoutMs}ms: a main-frame navigation had started but not committed, so the Page answered nothing. It was stopped once that wait ran out, so the Page answers again${recovered.url ? ` and shows ${recovered.url}` : ""}; the evaluation may still run late on that document. Reload or close the Page when that would be unsafe. Otherwise retry the call to continue on that document; to load the pending one, call page.goto(url, { timeout }) with a longer timeout.`,
       {
         timeoutMs,
         executionStopped: false,
@@ -3421,10 +3403,13 @@ function pageBudgetError(task, limit, ledger, tabs) {
       "",
       ...lines,
       "",
-      `Close: await task.page('${suggestion}').close()`,
-      `Reuse: await task.page('${suggestion}').goto(url)`
+      `Reuse: await task.page('${suggestion}').goto(url)`,
+      `Close: await task.page('${suggestion}').close()`
     ].join("\n")
   );
+}
+function taskSpaceLocatorText(space) {
+  return space.name ? JSON.stringify(space.name) : String(space.id);
 }
 function blankTabIds(tabs) {
   return tabs.filter((tab) => !tab.url || tab.url === "about:blank").map((tab) => tab.targetId);

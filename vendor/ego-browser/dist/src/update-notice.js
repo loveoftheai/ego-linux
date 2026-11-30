@@ -13,7 +13,7 @@ async function emitUpdateNotice(runtime, emit) {
       return;
     }
     emit(
-      `[ego-browser:notice] Ego Lite update is available (current ${info.currentVersion.trim()}). Finish the current browser task, then ask the user before running \`ego-browser upgrade\`; re-read the ego-browser Skill afterward.`
+      `[ego-browser:notice] ego lite update is available (current ${info.currentVersion.trim()}). Finish the current browser task, then ask the user before running \`ego-browser upgrade\`; run \`ego-browser skill\` again afterward.`
     );
   } catch {
   }

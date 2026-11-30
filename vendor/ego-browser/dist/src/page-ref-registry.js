@@ -1,5 +1,6 @@
 import { RefMap } from "./ref-map.js";
 const MAX_INVALIDATED_REFS_PER_TARGET = 1e4;
+const MAX_SUPERSEDED_REFS_PER_TARGET = 500;
 class PageRefRegistry {
   #targets = /* @__PURE__ */ new Map();
   #states = /* @__PURE__ */ new Map();
@@ -29,10 +30,18 @@ class PageRefRegistry {
   invalidateChangedDocuments(targetId, documents) {
     const state = this.#states.get(targetId);
     if (!state) return;
+    const superseded = /* @__PURE__ */ new Set();
     for (const ref of state.refs) {
       if (!ref.documentId || ref.documentId !== pageRefDocumentId(ref, documents)) {
         ref.active = false;
+        superseded.add(ref);
       }
+    }
+    let excess = superseded.size - MAX_SUPERSEDED_REFS_PER_TARGET;
+    if (excess > 0) {
+      state.refs = state.refs.filter(
+        (ref) => !(superseded.has(ref) && excess-- > 0)
+      );
     }
     this.#rebuild(targetId);
   }

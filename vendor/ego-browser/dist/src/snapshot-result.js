@@ -110,73 +110,12 @@ function renderSnapshotTree(nodes, depth = 0, output = []) {
   }
   return output;
 }
-async function validateSnapshotLocator(cdp, pageSessionId, iframeSessions, ref) {
-  const candidates = snapshotLocatorCandidates([ref]);
-  if (candidates.length === 0) return false;
-  const valid = await validateLocatorBackendNodes(
-    cdp,
-    pageSessionId,
-    iframeSessions,
-    candidates
-  );
-  return valid.has(0);
-}
-async function sanitizeSnapshotLocators(result, validator) {
-  if (!Array.isArray(result?.refs)) return result;
-  const invalidLocators = /* @__PURE__ */ new Map();
-  for (const ref of result.refs) {
-    const locator = ref?.loc;
-    if (typeof locator !== "string" || locator === "unstable" || locator === "ambiguous") {
-      continue;
-    }
-    if (await validator(ref)) continue;
-    delete ref.loc;
-    const refId = ref.refId ?? ref.backendNodeId;
-    if (refId !== void 0) {
-      const refLocators = invalidLocators.get(String(refId)) ?? /* @__PURE__ */ new Set();
-      refLocators.add(locator);
-      invalidLocators.set(String(refId), refLocators);
-    }
-  }
-  if (typeof result.content === "string" && invalidLocators.size > 0) {
-    result.content = omitSnapshotLocators(result.content, invalidLocators);
-  }
-  return result;
-}
-function omitSnapshotLocators(content, invalidLocators) {
-  const newline = content.includes("\r\n") ? "\r\n" : "\n";
-  return content.split(/\r?\n/).map((line) => omitSnapshotLineLocator(line, invalidLocators)).join(newline);
-}
-function omitSnapshotLineLocator(text, invalidLocators) {
-  const metadataIndex = findSnapshotMetadataStart(text);
-  if (metadataIndex < 0) return text;
-  const metadata = text.slice(metadataIndex);
-  if (!metadata.endsWith("]")) return text;
-  const prefix = metadata.match(/^\[ref=([^,\]]+),\s*loc=/);
-  if (!prefix) return text;
-  const candidates = invalidLocators.get(prefix[1]);
-  if (!candidates) return text;
-  for (const locator of candidates) {
-    const locatorEnd = prefix[0].length + locator.length;
-    if (metadata.startsWith(locator, prefix[0].length) && (metadata[locatorEnd] === "," || metadata[locatorEnd] === "]")) {
-      return `${text.slice(0, metadataIndex)}[ref=${prefix[1]}${metadata.slice(locatorEnd)}`;
-    }
-  }
-  return text;
-}
 async function preparePageSnapshotResult(services, pageSessionId, iframeSessions, result, rootContext = {}) {
   const adapter = {
     sendRaw: (method, params = {}, sessionId) => services.cdp(method, params, sessionId)
   };
   const refs = result?.refs || [];
   const descendantRefIds = typeof result?.content === "string" ? iframeDescendantRefIds(result.content) : /* @__PURE__ */ new Set();
-  const validIndexes = await validateLocatorBackendNodes(
-    adapter,
-    pageSessionId,
-    iframeSessions,
-    snapshotLocatorCandidates(refs)
-  );
-  const validRefs = new Set(refs.filter((_, index) => validIndexes.has(index)));
   await backfillSnapshotFrameIds(
     adapter,
     pageSessionId,
@@ -197,7 +136,7 @@ async function preparePageSnapshotResult(services, pageSessionId, iframeSessions
       ref.frameProvenance = rootContext.frameProvenance ?? "page";
     }
   }
-  return sanitizeSnapshotLocators(result, async (ref) => validRefs.has(ref));
+  return result;
 }
 async function backfillSnapshotFrameIds(cdp, pageSessionId, iframeSessions, result, descendantRefIds) {
   if (iframeSessions.size === 0 || typeof result.content !== "string") return;
@@ -290,7 +229,5 @@ export {
   compactSnapshotContent,
   compactSnapshotResult,
   preparePageSnapshotResult,
-  rewriteSnapshotRefIds,
-  sanitizeSnapshotLocators,
-  validateSnapshotLocator
+  rewriteSnapshotRefIds
 };

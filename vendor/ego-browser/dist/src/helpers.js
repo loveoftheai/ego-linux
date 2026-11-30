@@ -173,8 +173,8 @@ async function resolveTaskSpace(nameOrId, options = {}) {
       throw buildEgoError(
         {
           error: [
-            `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user (id ${existing.id}).`,
-            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${existing.id}).`,
+            `A task space named ${JSON.stringify(nameOrId)} already exists and belongs to the user.`,
+            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(nameOrId)}).`,
             "Otherwise use a different task space name."
           ].join("\n"),
           error_code: "EGO_TASK_SPACE_NAME_IN_USE"

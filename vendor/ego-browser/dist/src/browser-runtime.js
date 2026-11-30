@@ -19,7 +19,7 @@ const OOPIF_AUTO_ATTACH_PARAMS = {
   autoAttach: true,
   waitForDebuggerOnStart: true,
   flatten: true,
-  // Ego Lite can pause an excluded related target (dedicated worker,
+  // ego lite can pause an excluded related target (dedicated worker,
   // AudioWorklet, ...) without attaching it, leaving no session through which
   // the harness can resume it. Attach every type; the attach handler resumes
   // and detaches everything except iframes.
