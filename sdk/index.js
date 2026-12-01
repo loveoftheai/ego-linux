@@ -7052,7 +7052,7 @@ const PUBLIC_API_SCHEMA = [
     {
         name: "claimTaskSpace",
         signature: "await claimTaskSpace(nameOrId)",
-        summary: "Claim a user-owned or inactive space after user approval and return TaskSpace.",
+        summary: "Claim a user-owned space, or one whose task has ended, after user approval and return TaskSpace.",
     },
     {
         name: "takeOverTaskSpace",
@@ -20806,12 +20806,24 @@ class Page {
         });
     }
     async waitForLoadState(state = "load", options = {}) {
+        // Agents also write waitForLoadState({ state, timeout }), after the shape
+        // of waitForSelector(selector, { state }). Rejecting it stops a script
+        // whose navigation already ran, so read it as the positional form.
+        let loadState;
+        if (typeof state === "object") {
+            const { state: named = "load", ...rest } = state ?? {};
+            options = { ...rest, ...options };
+            loadState = named;
+        }
+        else {
+            loadState = state;
+        }
         validatePublicApiOptions("Page.waitForLoadState", options);
         const page = await this.#resolve();
         return this.#sharedPage(page, async ({ sessionId }) => {
             await this.#activate(page.targetId);
             try {
-                await waitForLoadStateInPage(this.#services, sessionId, state, options);
+                await waitForLoadStateInPage(this.#services, sessionId, loadState, options);
             }
             finally {
                 await this.#invalidateRefs(page);

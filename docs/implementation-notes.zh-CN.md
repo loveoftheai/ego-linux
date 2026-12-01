@@ -623,3 +623,59 @@ Port 侧：
   仍 `0.1.0`，port `package.json` 不变。绑定层无需改动（`src/*.js` 未动；
   快照首行是 CLI/SDK 输出文本，port 的 e2e 不断言旧格式）。
 - VERSION：`0.6.0.16-linux.14`。
+
+## 2026-12-01（每日同步）：linux.15——上游 release/v2.3.0 分支头 9dc590c（2026-11-30，waitForLoadState options 对象 + SKILL 等待改写）
+
+上游判定：最新 v\* tag 仍为 `v2.2.1`（`f499162`，2026-11-16）；
+`origin/main` HEAD 仍为 `56589ea8`（2026-11-26，docs 英文化），均不新于
+基线；`origin/dev` HEAD 仍为 `b692ba1`（2026-11-26，PR #814），自 11-27
+起未动。`origin/release/v2.3.0` 分支头前进到 `9dc590c`（2026-11-30
+23:33），是基线 `ff32478` 的直系后继（merge-base 即 `ff32478`，在其之
+上新增 3 个提交），尚无 v2.3.0 tag。main 线仍不是目标：`ff32478` 不是
+main 的祖先，同步到 main 会倒退（删 round-status 等 v2.3.0 工作），判定
+逻辑与 11-27/28/29/30 相同。
+
+上游变化（SDK，`package/ego-browser` 5 文件、+110/-50 行）：
+- `page-model.ts`（c9c24c4）：`Page.waitForLoadState()` 接受 options 对象
+  里的 state——`waitForLoadState({ state, timeout })` 与位置参数同义；
+  未知选项仍拒（`received unknown option: waitUntil`）；新增
+  `PageLoadState` 类型。无其他行为变化。
+- `public-api-schema.ts`：`claimTaskSpace` 摘要一词改动（"user-owned or
+  inactive" → "user-owned … or one whose task has ended"）。
+- `page-model.test.mjs`：新形式单测 +24 行。
+- `skill-body/SKILL.md`（4040a4d、9dc590c）：等待改写为条件式（默认单
+  Page；等待清单改列 `waitForURL` / `waitForSelector` /
+  `waitForFunction` 各有分工，不再列 `waitForLoadState`；`goto()` 后不
+  再 `waitForTimeout`）；新消息是否延续旧目标的判定写明；其余为措辞收
+  紧。
+- 无新公共 API；`package.json` 未动。
+
+Port 侧：
+- 两处 Linux 补丁在新源码逐字重打（`page-ledger.ts` 的
+  `EGO_BROWSER_INSTANCE_ID` 优先分支，上游仍从 ppid 派生，未变；
+  `browser-runtime.ts` 的 `enableEgoAutomation()` masking 回退），重打
+  后两文件与 linux.14 工作树逐字节一致；bundle 已核对含双补丁与新上游
+  代码（`waitForLoadState` 对象分支、`claimTaskSpace` 新摘要）。
+- 上游单测 `npm test` 720/721 通过（与 linux.14 相同；唯一失败仍是
+  `real-browser-fixture.test.mjs`，沙盒环境问题非回归：`ego-e2e.localhost`
+  被沙盒 DNS 解析到 198.18.197.187 且拦截 TCP，本轮报错为 HTTPParserError
+  嵌沙盒提示 "Other TCP connections is turned off"）。
+- `vendor/ego-browser/` 从新 worktree 构建全量同步（dist 6 文件变化 +
+  skill-body）；SDK package version 仍 `0.1.0`，port `package.json` 不变。
+  绑定层无需改动（`src/*.js` 未动；port 测试只用 `waitForLoadState('load')`
+  位置形式）。
+- 本轮新发现：staging 构建的 `--exclude tools/` 若不锚定根目录，会误排
+  `vendor/.../learnings/*/tools/*.js`（rsync 模式按名匹配任意层级）；已
+  改 `--exclude=/tools/`，staging 文件清单与 linux.14 逐项一致（138 文件）。
+- 验证（staging 树，`sdk/` 实物化，与 worktree 产物逐字节一致）：
+  `--version` → `0.6.0.16-linux.15`；e2e-3r PASS（状态行 `[264
+  "e2e-final-r3" closed]`）；快照门禁 15 case 全过、共 289 assertions
+  （含 environment initialization 前置 24 + observation helpers 51 +
+  pending navigation evaluate/screenshot 18），与 linux.14 计数完全一致；
+  新 `waitForLoadState({ state, timeout })` 对象形式实测通过（对象默认
+  state 与位置形式亦通过）；masking 实测：`navigator.webdriver === false`、
+  `window.chrome.runtime` 存在。全量 e2e 套件 92 case：81 通过、11 失败；
+  11 个失败与 linux.14 同条件重跑逐项一致（popup / 跨域 iframe 子树 / 加载
+  状态 favicon / 自动化钩子 `egoAutomated.ping` / 键盘粘贴等，均为
+  headless-shell 环境限制，非回归），故不阻塞推送。详见 progress.md。
+- VERSION：`0.6.0.16-linux.15`。

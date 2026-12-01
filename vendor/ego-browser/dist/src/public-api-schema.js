@@ -43,7 +43,7 @@ const PUBLIC_API_SCHEMA = [
   {
     name: "claimTaskSpace",
     signature: "await claimTaskSpace(nameOrId)",
-    summary: "Claim a user-owned or inactive space after user approval and return TaskSpace."
+    summary: "Claim a user-owned space, or one whose task has ended, after user approval and return TaskSpace."
   },
   {
     name: "takeOverTaskSpace",

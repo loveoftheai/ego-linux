@@ -1901,12 +1901,25 @@ ${overflow}`;
     });
   }
   async waitForLoadState(state2 = "load", options = {}) {
+    let loadState;
+    if (typeof state2 === "object") {
+      const { state: named = "load", ...rest } = state2 ?? {};
+      options = { ...rest, ...options };
+      loadState = named;
+    } else {
+      loadState = state2;
+    }
     validatePublicApiOptions("Page.waitForLoadState", options);
     const page = await this.#resolve();
     return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       try {
-        await waitForLoadStateInPage(this.#services, sessionId, state2, options);
+        await waitForLoadStateInPage(
+          this.#services,
+          sessionId,
+          loadState,
+          options
+        );
       } finally {
         await this.#invalidateRefs(page);
       }
