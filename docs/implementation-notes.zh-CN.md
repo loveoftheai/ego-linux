@@ -679,3 +679,54 @@ Port 侧：
   状态 favicon / 自动化钩子 `egoAutomated.ping` / 键盘粘贴等，均为
   headless-shell 环境限制，非回归），故不阻塞推送。详见 progress.md。
 - VERSION：`0.6.0.16-linux.15`。
+
+## 2026-12-02（每日同步）：linux.16——上游 beta tag v2.3.0-beta.1 31ad301（2026-12-01，Merge PR #836，round-status 复用提示）
+
+上游判定：最新 v* tag 前进到 `v2.3.0-beta.1`（`31ad301`，2026-12-01
+20:29，Merge PR #836 from citrolabs/release/v2.3.0）；`origin/main` HEAD
+仍为 `56589ea8`（2026-11-26，docs 英文化），不新于基线；`origin/dev`
+HEAD 同为 `31ad301`。目标取二者中较新的 tag（按提交日期），即
+`31ad301`。`31ad301` 是基线 `9dc590c` 的直系后继（merge-base 即
+`9dc590c`，其上新增 3 个提交：10da1b3、9d4b726、31ad301），无倒退。
+`origin/release/v2.3.0` 分支头仍为 `9dc590c`，尚无更新。
+
+上游变化（SDK，`package/ego-browser` 5 文件、+91/-6 行）：
+- `round-status.ts`（10da1b3）：ready 状态的 task space 在当前任务已开
+  5 个 Page 时，状态行末尾追加复用提示（`| you opened N Pages
+  (labels); to save memory, consider reusing one you no longer need with
+  goto()`），只统计 `createdInTask` 的 Page（用户 Tab 与早前 finish()
+  保留的 Page 不计入）；阈值 `REUSE_HINT_PAGE_COUNT = 5`，低于 Page
+  上限，属于提醒而非拦截；非 ready 状态不提示。
+- `page-model.ts`（10da1b3）：`RoundStatusPage` 增加 `createdInTask`
+  字段，`TaskSpace` 构造 Page 与 `readyRoundStatus` 汇总时透传。
+- `skill-body/SKILL.md`（9d4b726）："Using several Pages" 改写——用完的
+  Page 用 `goto()` 复用以省内存，并行最多开 5 个。
+- 测试：`page-model.test.mjs` +31 行、`round-status.test.mjs` +29 行，
+  各新增 1 个用例。无新公共 API。
+
+Port 侧：
+- 两处 Linux 补丁在新源码逐字重打（`page-ledger.ts` 的
+  `EGO_BROWSER_INSTANCE_ID` 优先分支，上游仍从 ppid 派生，未变；
+  `browser-runtime.ts` 的 `enableEgoAutomation()` masking 回退），重打
+  后两文件与 linux.15 工作树逐字节一致；bundle 已核对含双补丁与新上游
+  代码（`reuseHint`、`createdInTask`）。
+- 上游单测 `npm test` 722/723 通过（linux.15 时 720/721，+2 为本次新增
+  用例，全部通过；唯一失败仍是 `real-browser-fixture.test.mjs`，沙盒环
+  境问题非回归：`ego-e2e.localhost` 被沙盒 DNS 解析到 198.18.197.187
+  且拦截 TCP，本轮报错为 HTTPParserError 嵌沙盒提示 "Other TCP
+  connections is turned off"）。
+- `vendor/ego-browser/` 从新 worktree 构建全量同步（dist 6 文件变化 +
+  skill-body）；SDK package version 仍 `0.1.0`，port `package.json` 不变。
+  绑定层无需改动（`src/*.js` 未动；round-status 行格式变化只影响状态
+  行文本，launcher 直通不解析）。
+- 验证（staging 树，`sdk/` 实物化，与 worktree 产物逐字节一致）：
+  `--version` → `0.6.0.16-linux.16`；e2e-3r PASS（状态行 `[297
+  "e2e-final-r3" closed]`）；快照门禁 15 case 全过、共 289 assertions
+  （含 environment initialization 前置 24 + observation helpers 51 +
+  pending navigation evaluate/screenshot 18），与 linux.14/15 计数完全
+  一致；复用提示实测：5 个 newPage 后状态行含 `you opened 6 Pages
+  (p1, p2, p3, p4, p5, p6); to save memory, consider reusing one you no
+  longer need with goto()`（p1 为 space 初始空白锚点，同样计入
+  createdInTask，符合上游计数口径）；masking 实测：`navigator.webdriver
+  === false`、`window.chrome.runtime` 存在。详见 progress.md。
+- VERSION：`0.6.0.16-linux.16`。

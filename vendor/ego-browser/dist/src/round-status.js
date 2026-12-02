@@ -1,4 +1,5 @@
 const REFRESH_TIMEOUT_MS = 1500;
+const REUSE_HINT_PAGE_COUNT = 5;
 const touched = /* @__PURE__ */ new Map();
 const statuses = /* @__PURE__ */ new Map();
 const refreshFailures = /* @__PURE__ */ new Map();
@@ -86,7 +87,7 @@ function formatRoundStatus(notices) {
       const tags = pageTags(page, notice);
       return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
     });
-    return pages.length > 0 ? `${head}: ${pages.join(", ")}` : head;
+    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}`;
   });
   return {
     line: `[${parts.join("; ")}]
@@ -101,6 +102,13 @@ function resetRoundStatus() {
 }
 function sortPages(pages) {
   return [...pages].sort((a, b) => labelNumber(a.label) - labelNumber(b.label));
+}
+function reuseHint(status) {
+  if (status.state !== "ready") return "";
+  const own = (status.pages ?? []).filter((page) => page.createdInTask);
+  if (own.length < REUSE_HINT_PAGE_COUNT) return "";
+  const labels = own.map((page) => page.label).join(", ");
+  return ` | you opened ${own.length} Pages (${labels}); to save memory, consider reusing one you no longer need with goto()`;
 }
 function pageTags(page, notice) {
   const tags = [];

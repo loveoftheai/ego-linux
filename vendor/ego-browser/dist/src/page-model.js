@@ -1127,7 +1127,8 @@ class TaskSpace {
         label: entry.label,
         title: "",
         targetId,
-        openedBy: entry.openedBy
+        openedBy: entry.openedBy,
+        createdInTask: entry.createdInTask
       });
       await this.#services.ensureSession(targetId);
       return new Page(this, entry.label, this.#services, entry);
@@ -1250,7 +1251,8 @@ function readyRoundStatus(ledger, tabs) {
         label,
         title: titles.get(page.targetId),
         targetId: page.targetId,
-        openedBy: page.openedBy
+        openedBy: page.openedBy,
+        createdInTask: page.createdInTask
       }))
     )
   };

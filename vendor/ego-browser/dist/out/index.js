@@ -167,6 +167,12 @@ function pageKey(spaceId, targetId) {
 }
 
 const REFRESH_TIMEOUT_MS = 1_500;
+/**
+ * Open Pages of the current task at which the line suggests reusing one. It is
+ * below the Page budget on purpose: the budget stops newPage(), this only
+ * reminds the agent that every open Page costs memory.
+ */
+const REUSE_HINT_PAGE_COUNT = 5;
 const touched = new Map();
 const statuses = new Map();
 /** A failed final check freezes the status and explains why it is unknown. */
@@ -279,7 +285,7 @@ function formatRoundStatus(notices) {
             const tags = pageTags(page, notice);
             return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
         });
-        return pages.length > 0 ? `${head}: ${pages.join(", ")}` : head;
+        return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}`;
     });
     return {
         line: `[${parts.join("; ")}]\n`,
@@ -295,6 +301,19 @@ function resetRoundStatus() {
 /** Ledger-label order: p2 before p10. */
 function sortPages(pages) {
     return [...pages].sort((a, b) => labelNumber(a.label) - labelNumber(b.label));
+}
+/**
+ * Names the agent's own Pages, so that the Page it reuses is not one of the
+ * user's or one that an earlier finish() kept for the user.
+ */
+function reuseHint(status) {
+    if (status.state !== "ready")
+        return "";
+    const own = (status.pages ?? []).filter((page) => page.createdInTask);
+    if (own.length < REUSE_HINT_PAGE_COUNT)
+        return "";
+    const labels = own.map((page) => page.label).join(", ");
+    return ` | you opened ${own.length} Pages (${labels}); to save memory, consider reusing one you no longer need with goto()`;
 }
 function pageTags(page, notice) {
     const tags = [];
@@ -20094,6 +20113,7 @@ class TaskSpace {
                 title: "",
                 targetId,
                 openedBy: entry.openedBy,
+                createdInTask: entry.createdInTask,
             });
             await this.#services.ensureSession(targetId);
             return new Page(this, entry.label, this.#services, entry);
@@ -20225,6 +20245,7 @@ function readyRoundStatus(ledger, tabs) {
             title: titles.get(page.targetId),
             targetId: page.targetId,
             openedBy: page.openedBy,
+            createdInTask: page.createdInTask,
         }))),
     };
 }
