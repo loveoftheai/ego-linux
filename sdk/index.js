@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { existsSync, writeSync, readFileSync, rmSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve, join, isAbsolute, win32, relative } from 'node:path';
+import { dirname, resolve, join, isAbsolute, win32 } from 'node:path';
 import { writeFile, mkdir, copyFile, rm, stat, readFile, readdir } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { loadEnvFile as loadEnvFile$1, stdout, stderr, stdin } from 'node:process';
@@ -22239,252 +22239,6 @@ function configuredPageBudget() {
     return Number.isInteger(configured) && configured > 0 ? configured : 8;
 }
 
-function learningsRoot(workspace = agentWorkspace()) {
-    return join(workspace, "learnings");
-}
-const siteSkillsRoot = learningsRoot;
-async function siteSkillsForUrl$1(url, options = {}) {
-    const hostname = urlHostname(url);
-    if (!hostname) {
-        return [];
-    }
-    const root = options.root || learningsRoot(options.agentWorkspace || agentWorkspace());
-    const matches = [];
-    for (const siteDir of await iterLearningDirs(root)) {
-        let manifest;
-        try {
-            manifest = await loadLearningManifest(siteDir);
-        }
-        catch {
-            continue;
-        }
-        const domains = Array.isArray(manifest.domains) ? manifest.domains : [];
-        if (domains.some((domain) => typeof domain === "string" && domainMatches(hostname, domain))) {
-            matches.push(learningEntry(siteDir, manifest));
-        }
-    }
-    return matches;
-}
-async function iterLearningDirs(root) {
-    let entries;
-    try {
-        entries = await readdir(root, { withFileTypes: true });
-    }
-    catch {
-        return [];
-    }
-    return entries
-        .filter((entry) => entry.isDirectory() && !entry.name.startsWith("_"))
-        .map((entry) => join(root, entry.name))
-        .sort();
-}
-async function loadLearningManifest(siteDir) {
-    let parsed;
-    try {
-        parsed = JSON.parse(await readFile(join(siteDir, "manifest.json"), "utf8"));
-    }
-    catch (error) {
-        throw new Error(`site skill ${JSON.stringify(siteDir)} has invalid or missing manifest.json: ${error.message}`);
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error(`site skill ${JSON.stringify(siteDir)} manifest must be an object`);
-    }
-    return parsed;
-}
-function learningEntry(siteDir, manifest) {
-    const notes = Array.isArray(manifest.notes) ? manifest.notes : [];
-    return {
-        id: manifest.id || siteDir.split(/[\\/]/).at(-1),
-        name: manifest.name || manifest.id || siteDir.split(/[\\/]/).at(-1),
-        path: siteDir,
-        domains: Array.isArray(manifest.domains) ? [...manifest.domains] : [],
-        notes: notes.map((note) => join(siteDir, note)),
-        nodeTools: toolSchemasNode(manifest),
-        browserTools: toolSchemasBrowser(manifest),
-    };
-}
-function urlHostname(url) {
-    try {
-        const parsed = String(url).includes("://")
-            ? new URL(String(url))
-            : new URL(`https://${url}`);
-        return (parsed.hostname || "").toLowerCase().replace(/\.$/, "");
-    }
-    catch {
-        return "";
-    }
-}
-function domainMatches(hostname, pattern) {
-    const normalized = String(pattern || "")
-        .toLowerCase()
-        .replace(/\.$/, "");
-    if (normalized.startsWith("*.")) {
-        const suffix = normalized.slice(2);
-        return hostname.endsWith(`.${suffix}`);
-    }
-    return hostname === normalized;
-}
-function toolSchemasNode(manifest) {
-    const value = manifest.nodeTools;
-    if (!value || typeof value !== "object" || Array.isArray(value))
-        return {};
-    return { ...value };
-}
-function toolSchemasBrowser(manifest) {
-    const value = manifest.browserTools;
-    if (!value || typeof value !== "object" || Array.isArray(value))
-        return {};
-    return { ...value };
-}
-
-/**
- * Load learned context for a given URL.
- * Returns site knowledge (notes content, available tools, selector hints).
- */
-async function loadLearnedContext(url, options = {}) {
-    const matches = await siteSkillsForUrl$1(url, options);
-    if (matches.length === 0) {
-        return {
-            exists: false,
-            siteId: null,
-            siteName: null,
-            domain: urlHostname(url),
-            knowledge: [],
-            tools: [],
-        };
-    }
-    const toolSignatures = [];
-    const knowledgeNotes = [];
-    for (const entry of matches) {
-        const siteId = entry.id;
-        for (const notePath of entry.notes) {
-            if (!isLearningNotePath(entry.path, notePath)) {
-                continue;
-            }
-            let content;
-            try {
-                content = await readFile(notePath, "utf8");
-            }
-            catch {
-                continue;
-            }
-            const fileName = notePath.split(/[\\/]/).pop() || "";
-            knowledgeNotes.push({ siteId, fileName, content });
-        }
-        // Build tool signatures with usage examples
-        const nodeTools = entry.nodeTools || {};
-        for (const [toolName, schema] of Object.entries(nodeTools)) {
-            toolSignatures.push({
-                siteId,
-                toolName,
-                toolType: "node",
-                description: schema.description || "",
-                args: schema.args || {},
-                example: `await runSiteTool("${siteId}", "${toolName}", { ... })`,
-            });
-        }
-        const browserTools = entry.browserTools || {};
-        for (const [toolName, schema] of Object.entries(browserTools)) {
-            toolSignatures.push({
-                siteId,
-                toolName,
-                toolType: "browser",
-                description: schema.description || "",
-                args: schema.args || {},
-                example: `await runSiteBrowserTool("${siteId}", "${toolName}", { ... })`,
-            });
-        }
-    }
-    return {
-        exists: true,
-        siteId: matches[0].id,
-        siteName: matches[0].name,
-        domain: urlHostname(url),
-        knowledge: knowledgeNotes,
-        tools: toolSignatures,
-    };
-}
-function isLearningNotePath(siteDir, notePath) {
-    const relativePath = relative(resolve(siteDir), resolve(notePath));
-    const parts = relativePath.split(/[\\/]/);
-    return (parts.length === 2 &&
-        parts[0] === "notes" &&
-        parts[1].endsWith(".md") &&
-        parts.every((part) => part && part !== "." && part !== ".."));
-}
-async function findSiteSkill(siteId, options = {}) {
-    const root = options.root || siteSkillsRoot(options.agentWorkspace);
-    for (const siteDir of await iterLearningDirs(root)) {
-        const manifest = await loadLearningManifest(siteDir);
-        if (manifest.id === siteId) {
-            return { siteDir, manifest };
-        }
-    }
-    throw siteSkillNotFoundError(siteId, root);
-}
-async function runNodeSiteTool(siteId, toolName, args = {}, ctx, options = {}) {
-    const { siteDir, manifest } = await findSiteSkill(siteId, options);
-    const schema = toolSchemas(manifest, "nodeTools")[toolName];
-    if (!schema || typeof schema !== "object") {
-        throw new Error(`Node tool ${JSON.stringify(toolName)} is not declared by site skill ${JSON.stringify(siteId)}`);
-    }
-    const toolPath = relativeSitePath(siteDir, schema.path, "Node tool");
-    const module = await import(`${pathToFileURL(toolPath).href}?t=${Date.now()}`);
-    const callableName = schema.callable;
-    if (typeof callableName !== "string" || !callableName.trim()) {
-        throw new Error(`Node tool ${JSON.stringify(toolName)} must declare a callable`);
-    }
-    const tool = module[callableName];
-    if (typeof tool !== "function") {
-        throw new Error(`site skill ${JSON.stringify(siteId)} is missing Node callable ${JSON.stringify(callableName)}`);
-    }
-    return tool(ctx, args || {});
-}
-async function loadBrowserToolSource(siteId, toolName, options = {}) {
-    const { siteDir, manifest } = await findSiteSkill(siteId, options);
-    const schema = toolSchemas(manifest, "browserTools")[toolName];
-    if (!schema || typeof schema !== "object") {
-        throw new Error(`browser tool ${JSON.stringify(toolName)} is not declared by site skill ${JSON.stringify(siteId)}`);
-    }
-    const toolPath = relativeSitePath(siteDir, schema.path, "browser tool");
-    return readFile(toolPath, "utf8");
-}
-function wrapBrowserTool(source, args = {}) {
-    return `(async () => { const __egoBrowserTool = ${source}; return await __egoBrowserTool(${JSON.stringify(args || {})}); })()`;
-}
-function siteSkillNotFoundError(siteId, searchedRoot) {
-    const workspace = process.env.EGO_BROWSER_AGENT_WORKSPACE || "unset";
-    const lines = [
-        `site skill not found: ${JSON.stringify(siteId)}`,
-        `  searched: ${searchedRoot}`,
-        `  EGO_BROWSER_AGENT_WORKSPACE: ${workspace}`,
-        `  hint: ensure your write path begins with the searched root above`,
-    ];
-    return new Error(lines.join("\n"));
-}
-function toolSchemas(manifest, key) {
-    const value = manifest[key] || {};
-    return value && typeof value === "object" && !Array.isArray(value)
-        ? { ...value }
-        : {};
-}
-function relativeSitePath(siteDir, manifestPath, label) {
-    if (typeof manifestPath !== "string" || !manifestPath.trim()) {
-        throw new Error(`${label} path must be a non-empty relative path`);
-    }
-    if (manifestPath.includes("\\") ||
-        isAbsolute(manifestPath) ||
-        manifestPath.split("/").includes("..")) {
-        throw new Error(`${label} path must be relative to the site skill directory`);
-    }
-    const resolved = resolve(siteDir, manifestPath);
-    const siteRoot = resolve(siteDir);
-    if (resolved !== siteRoot && !resolved.startsWith(`${siteRoot}/`)) {
-        throw new Error(`${label} path must stay inside the site skill directory`);
-    }
-    return resolved;
-}
-
 /**
  * List Agent-owned and user-owned spaces exposed by ego lite.
  * Use the numeric id as the stable locator; display names may be duplicated.
@@ -22962,57 +22716,6 @@ function findMatchingTaskSpace(spaces, nameOrId) {
     }
     return undefined;
 }
-async function siteSkillsForUrl(url) {
-    return siteSkillsForUrl$1(url, {
-        agentWorkspace: state.agentWorkspace(),
-    });
-}
-/**
- * Return site skills matching a URL, or the current page URL when omitted.
- * @param {string} [url] URL to inspect for site skills.
- * @returns {Promise<Array<object|string>>}
- */
-async function siteSkills(url = undefined) {
-    const targetUrl = url ?? (await pageInfo()).url ?? "";
-    return siteSkillsForUrl(targetUrl);
-}
-/**
- * Run a learned Node site tool with the helper context.
- * @param {string} siteId Site identifier.
- * @param {string} toolName Tool name within the site.
- * @param {object} [args] Tool arguments.
- * @returns {Promise<any>} Tool result.
- */
-async function runSiteTool(siteId, toolName, args = {}) {
-    return runNodeSiteTool(siteId, toolName, args, helperContext(), {
-        agentWorkspace: state.agentWorkspace(),
-    });
-}
-/**
- * Run a learned browser-side site tool in the current page.
- * @param {string} siteId Site identifier.
- * @param {string} toolName Tool name within the site.
- * @param {object} [args] Tool arguments.
- * @returns {Promise<any>} Browser tool result.
- */
-async function runSiteBrowserTool(siteId, toolName, args = {}) {
-    const source = await loadBrowserToolSource(siteId, toolName, {
-        agentWorkspace: state.agentWorkspace(),
-    });
-    return js(wrapBrowserTool(source, args));
-}
-/**
- * Load learned context for the current page or a given URL.
- * Returns accumulated site knowledge: notes content, available tools, usage examples.
- * @param {string} [url] URL to inspect. Defaults to current page.
- * @returns {Promise<object>} Learned context with knowledge and tool signatures.
- */
-async function learnContext(url = undefined) {
-    const targetUrl = url ?? (await pageInfo()).url ?? "";
-    return loadLearnedContext(targetUrl, {
-        agentWorkspace: state.agentWorkspace(),
-    });
-}
 function helperContext(extra = {}, { printHelp = (text) => bufferOutput(`${text}\n`), } = {}) {
     const { newTab: _newTab, ...publicNav } = nav;
     const all = {
@@ -23026,11 +22729,6 @@ function helperContext(extra = {}, { printHelp = (text) => bufferOutput(`${text}
         js,
         serverFetch,
         browserFetch,
-        siteSkills,
-        siteSkillsForUrl,
-        runSiteTool,
-        runSiteBrowserTool,
-        learnContext,
         profiles,
         listTaskSpaces,
         switchTaskSpace,
@@ -23375,7 +23073,6 @@ function installEgoSdk(target = globalThis, options = {}) {
                 cliLogFn(line);
         });
         target.ego.helpers = installed;
-        target.ego.learnings = {};
         if (!target.ego[EGO_WRAPPED]) {
             const taskSelection = {};
             wrapCreateTab(target.ego);
@@ -23490,7 +23187,6 @@ function wrapCreateTab(ego) {
 function exposeEgoMethods(target, ego) {
     const skip = new Set([
         "helpers",
-        "learnings",
         "useTaskSpace",
         "createTaskSpace",
         "claimTaskSpace",
@@ -23514,4 +23210,4 @@ function exposeEgoMethods(target, ego) {
     }
 }
 
-export { INTERNAL_URL_PREFIXES, NAME, __testing, browserFetch, captureScreenshot, cdp, claimTaskSpace, click, closeTab, completeTaskSpace, currentTab, dispatchKey$1 as dispatchKey, disposeEgoSdk, doubleClick, dragMouse, drainEvents, elementCenter, ensureRealTab, fillInput, gotoAndWait, gotoUrl, handOffTaskSpace, helperContext, hover, iframeTarget, installEgoSdk, js, learnContext, listTabs, listTaskSpaces, loadAgentHelpers, newTaskSpace, openOrReuseTab, pageInfo, pressKey, profiles, runMain, runSiteBrowserTool, runSiteTool, scroll, scrollBy, scrollToBottomUntil, serverFetch, siteSkills, siteSkillsForUrl, snapshot, snapshotRaw, snapshotText, switchTab, switchTaskSpace, takeOverTaskSpace, taskSpace, typeText, uploadFile, useOrCreateTaskSpace, wait, waitForAgentControl, waitForElement, waitForLoad, waitForNetworkIdle$1 as waitForNetworkIdle };
+export { INTERNAL_URL_PREFIXES, NAME, __testing, browserFetch, captureScreenshot, cdp, claimTaskSpace, click, closeTab, completeTaskSpace, currentTab, dispatchKey$1 as dispatchKey, disposeEgoSdk, doubleClick, dragMouse, drainEvents, elementCenter, ensureRealTab, fillInput, gotoAndWait, gotoUrl, handOffTaskSpace, helperContext, hover, iframeTarget, installEgoSdk, js, listTabs, listTaskSpaces, loadAgentHelpers, newTaskSpace, openOrReuseTab, pageInfo, pressKey, profiles, runMain, scroll, scrollBy, scrollToBottomUntil, serverFetch, snapshot, snapshotRaw, snapshotText, switchTab, switchTaskSpace, takeOverTaskSpace, taskSpace, typeText, uploadFile, useOrCreateTaskSpace, wait, waitForAgentControl, waitForElement, waitForLoad, waitForNetworkIdle$1 as waitForNetworkIdle };

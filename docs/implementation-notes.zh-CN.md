@@ -730,3 +730,72 @@ Port 侧：
   createdInTask，符合上游计数口径）；masking 实测：`navigator.webdriver
   === false`、`window.chrome.runtime` 存在。详见 progress.md。
 - VERSION：`0.6.0.16-linux.16`。
+
+## 2026-12-05（每日同步）：linux.17——上游 dev head f35c165（2026-12-04，Merge PR #873）
+
+上游判定：最新 v* tag 仍为 `v2.3.0-beta.1`（`31ad301`，2026-12-01），与
+基线相同；`origin/main` HEAD 前进到 `1d6c2e6`（2026-12-04 11:31，Merge PR
+#868），按提交日期新于基线，但其 SDK 树是 v2.2.1 线——与 `f35c165` 的
+`package/` 对比少 59 文件、净 -3937 行，缺 v2.3.0 重构（page-model
+重写、round-status 删除、snapshot-result 改动等），同步到它会让 port
+倒退，故不是前进目标。`origin/dev` HEAD 前进到 `f35c165`（2026-12-04
+16:06，Merge PR #873），`31ad301` 是其直系祖先（merge-base 即
+`31ad301`，其上新增 14 个提交），无倒退；目标取 dev head `f35c165`。
+`origin/release/v2.3.0` 分支头仍为 `9dc590c`。
+
+上游变化（SDK，`package/ego-browser` 14 文件、+185/-969 行；另有
+`skills/` 与 `plugins/` 下 bundled learnings 删除、CI/文档类改动）：
+- `src/learning/*` 整体删除（1de9854，`check-domain-learning.ts` /
+  `index.ts` / `validate-learning-format.ts`，共 828 行）；`helpers.ts`
+  删学习相关导出与 helper（`siteSkills` / `siteSkillsForUrl` /
+  `runSiteTool` / `runSiteBrowserTool` / `learnContext`，-68 行）；
+  `index.ts` 的 `EgoRuntime` 删 `learnings` 字段；`package.json` 删
+  `validate:site-skills` 脚本（`validate-site-skills.ts` 一并删除），
+  `prepare` 改为 `node scripts/install-git-hooks.mjs`（新增
+  `install-git-hooks.mjs`；`npm run build` 不触发 prepare，无影响）。
+- Bundled site learnings 删除（4bfae74）：`skills/ego-browser/learnings/`
+  与 `plugins/ego/skills/ego-browser/learnings/`（github/google/x-com
+  三站）全部删除；`build.mjs` 的 entrySkillEntries 删 `learnings`，新
+  bundle 不再打包 learnings。
+- e2e（PR #862/#863）：page wheel 目标点改取 `#inner-scroll` 右侧、避开
+  嵌套滚动容器（`pointer.mjs`，e8b93c9）；`npm ci` 与 `npm run e2e` 可在
+  Windows 跑（38ac4f7）；e2e runner 改为直接 `node scripts/build.mjs`
+  而非经 npm（runner.mjs，Windows 上 npm 是 .cmd shim）。
+- 其余：CI codex-review 改为只审增量（0ff5cb0、24b4df5，12-04 已评估为
+  无 SDK 改动，本次一并带上）；新增 `scripts/ego-skill-dev.sh`（用 agent
+  试 checkout 的开发脚本，port 不消费）；`plugins/ego/package.json` 的
+  npm version  bump 到 1.0.1（b8c6277，plugins 不在 port 消费范围）。
+  `skill-body/SKILL.md` 无改动。无新公共 API（只有删除）；SDK package
+  version 仍 `0.1.0`，port `package.json` 不变。
+
+Port 侧：
+- 两处 Linux 补丁在新源码逐字重打（`page-ledger.ts` 的
+  `EGO_BROWSER_INSTANCE_ID` 优先分支，上游仍从 ppid 派生，未变；
+  `browser-runtime.ts` 的 `enableEgoAutomation()` masking 回退），重打后
+  两文件与 linux.16 工作树逐字节一致；bundle 已核对含双补丁且无学习
+  代码（`dist/out/index.js` 中 `learnContext`/`siteSkillsForUrl` 零命中，
+  `dist/` 下无 `learning` 路径；`dist` 文件数 75→56）。
+- 绑定层无需改动（`src/*.js`、launcher、`package.json` 均无对已删除学习
+  API 的引用；port 测试只用 `waitForLoadState('load')` 位置形式）。
+- 上游单测 `npm test` 722/723 通过（与 linux.16 计数完全一致；唯一失败
+  仍是 `real-browser-fixture.test.mjs`，沙盒环境问题非回归：
+  `ego-e2e.localhost` 被沙盒 DNS 解析到 198.18.197.187 且拦截 TCP，本轮
+  报错为 HTTPParserError 嵌沙盒提示 "Other TCP connections is turned
+  off"）。
+- 验证（staging 树，`sdk/` 实物化，与 worktree 产物逐字节一致）：
+  `--version` → `0.6.0.16-linux.17`；e2e-3r PASS（状态行 `[301
+  "e2e-final-r3" closed]`）；快照门禁 15 case 全过、共 289 assertions
+  （含 environment initialization 前置 24 + observation helpers 51 +
+  pending navigation evaluate/screenshot 18），与 linux.14/15/16 计数完全
+  一致；复用提示实测：新 space 名下 5 个 newPage 后状态行含 `you opened
+  6 Pages (p1, p2, p3, p4, p5, p6); to save memory, consider reusing one
+  you no longer need with goto()`，与 linux.16 一致（复用旧 space 名时
+  p1 显示为 (user)、只计 5 页，系旧 space 残留状态所致，新名复测为 6
+  页，非回归）；masking 实测：`navigator.webdriver === false`、
+  `window.chrome.runtime` 存在。全量 e2e 套件 92 case：81 通过、11 失败，
+  与 linux.14/15 逐项同名（popup / 跨域 iframe 子树 / 加载状态 /
+  自动化钩子 / 键盘等，均为 headless-shell 环境限制）；其中 pointer
+  case 较 linux.14 前进：上游 wheel 修复生效，page wheel 步骤通过、45
+  assertions 后才在 right-click 步骤失败（linux.14 在 wheel 步骤 7
+  assertions 即失败），非回归。详见 progress.md。
+- VERSION：`0.6.0.16-linux.17`。

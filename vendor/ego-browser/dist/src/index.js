@@ -82,7 +82,6 @@ function installEgoSdk(target = globalThis, options = {}) {
       else cliLogFn(line);
     });
     target.ego.helpers = installed;
-    target.ego.learnings = {};
     if (!target.ego[EGO_WRAPPED]) {
       const taskSelection = {};
       wrapCreateTab(target.ego);
@@ -188,7 +187,6 @@ function wrapCreateTab(ego) {
 function exposeEgoMethods(target, ego) {
   const skip = /* @__PURE__ */ new Set([
     "helpers",
-    "learnings",
     "useTaskSpace",
     "createTaskSpace",
     "claimTaskSpace",

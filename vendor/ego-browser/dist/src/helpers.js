@@ -22,13 +22,6 @@ import {
   touchTaskSpaceForRound,
   rollbackCreatedTaskSpace
 } from "./page-model.js";
-import {
-  loadBrowserToolSource,
-  loadLearnedContext,
-  runNodeSiteTool,
-  siteSkillsForUrl as siteSkillsForUrlCore,
-  wrapBrowserTool
-} from "./learning/index.js";
 import { NAME } from "./state.js";
 import { cdp as cdp2, js as js2 } from "./cdp-eval.js";
 import {
@@ -439,32 +432,6 @@ function findMatchingTaskSpace(spaces, nameOrId) {
   }
   return void 0;
 }
-async function siteSkillsForUrl(url) {
-  return siteSkillsForUrlCore(url, {
-    agentWorkspace: state.agentWorkspace()
-  });
-}
-async function siteSkills(url = void 0) {
-  const targetUrl = url ?? (await nav.pageInfo()).url ?? "";
-  return siteSkillsForUrl(targetUrl);
-}
-async function runSiteTool(siteId, toolName, args = {}) {
-  return runNodeSiteTool(siteId, toolName, args, helperContext(), {
-    agentWorkspace: state.agentWorkspace()
-  });
-}
-async function runSiteBrowserTool(siteId, toolName, args = {}) {
-  const source = await loadBrowserToolSource(siteId, toolName, {
-    agentWorkspace: state.agentWorkspace()
-  });
-  return js(wrapBrowserTool(source, args));
-}
-async function learnContext(url = void 0) {
-  const targetUrl = url ?? (await nav.pageInfo()).url ?? "";
-  return loadLearnedContext(targetUrl, {
-    agentWorkspace: state.agentWorkspace()
-  });
-}
 function helperContext(extra = {}, {
   printHelp = (text) => bufferOutput(`${text}
 `)
@@ -481,11 +448,6 @@ function helperContext(extra = {}, {
     js,
     serverFetch,
     browserFetch,
-    siteSkills,
-    siteSkillsForUrl,
-    runSiteTool,
-    runSiteBrowserTool,
-    learnContext,
     profiles,
     listTaskSpaces,
     switchTaskSpace,
@@ -555,7 +517,6 @@ export {
   hover,
   iframeTarget,
   js2 as js,
-  learnContext,
   listTabs,
   listTaskSpaces,
   loadAgentHelpers,
@@ -564,14 +525,10 @@ export {
   pageInfo,
   pressKey,
   profiles,
-  runSiteBrowserTool,
-  runSiteTool,
   scroll,
   scrollBy,
   scrollToBottomUntil,
   serverFetch2 as serverFetch,
-  siteSkills,
-  siteSkillsForUrl,
   snapshot,
   snapshotRaw,
   snapshotText,
