@@ -57,6 +57,65 @@ const isUserControlled = (space) =>
   space.ownership === "user" || space.ownership === "agentDelegatedToUser";
 
 /**
+ * Chromium's built-in PDF viewer (chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/).
+ * Its Download button saves through chrome.fileSystem.chooseEntry — a native
+ * save dialog that writes the file directly, so no download-manager item is
+ * ever created and the SDK's waitForEvent("download") can never resolve.
+ */
+const PDF_VIEWER_URL_PREFIX =
+  "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/";
+
+/**
+ * Viewer-side half of the PDF download shim (see #installPdfViewerSupport):
+ * redirect the viewer's save-file picker to post the PDF URL to the parent
+ * tab, where the listener below turns it into a genuine download-manager
+ * download. The viewer callback is deliberately never called: the viewer
+ * waits for a file entry that never comes, while the download proceeds.
+ */
+const PDF_VIEWER_PATCH_SOURCE = `(() => {
+  if (window.__egoPdfDownloadPatched) return 'already';
+  var fs = window.chrome && chrome.fileSystem;
+  if (!fs || typeof fs.chooseEntry !== 'function') return 'no-chooseEntry';
+  fs.chooseEntry = function (options, callback) {
+    try {
+      var el = document.querySelector('#viewer');
+      var url = (el && el.originalUrl) || '';
+      if (url) window.parent.postMessage({ __egoPdfDownload: url }, new URL(url).origin);
+      window.__egoPdfDownloadPosted = url;
+    } catch (e) { window.__egoPdfDownloadError = String(e); }
+  };
+  window.__egoPdfDownloadPatched = true;
+  return 'patched';
+})()`;
+
+/**
+ * Tab-side half of the PDF download shim: an inert message listener that
+ * turns a viewer download post into a same-origin <a download> click, i.e.
+ * a genuine download-manager download of the same URL (same origin, so the
+ * download attribute is honored and the event carries the real URL and the
+ * Content-Disposition filename). Only reacts to posts from the viewer
+ * extension origin.
+ */
+const PDF_DOWNLOAD_LISTENER_SOURCE = `(() => {
+  if (window.__egoPdfDownloadListener) return 'already';
+  window.__egoPdfDownloadListener = true;
+  window.addEventListener('message', function (event) {
+    var data = event && event.data;
+    if (!data || typeof data.__egoPdfDownload !== 'string') return;
+    if (event.origin !== 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai') return;
+    try {
+      var a = document.createElement('a');
+      a.href = data.__egoPdfDownload;
+      a.setAttribute('download', '');
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      a.remove();
+    } catch (e) { /* the download simply does not happen */ }
+  });
+  return 'installed';
+})()`;
+
+/**
  * Linux equivalent of the original's browser-side update signal.
  * The stock SDK prints "[ego-browser:notice] Ego Lite update is available …
  * run `ego-browser upgrade`" exactly when getBrowserVersion() reports
@@ -99,6 +158,21 @@ export class EgoBindings {
   #state;
   #selectedId = null;
   #sessions = new Map(); // `${profileId}::${targetId}` -> binding-owned CDP sessionId
+  // Targets where the PDF download shim was registered with
+  // Page.addScriptToEvaluateOnNewDocument, so a later navigation cannot
+  // wipe it: `${profileId}::${targetId}` -> "listener" | "patch".
+  #pdfInjected = new Set();
+  // Viewer targets whose shim (listener in the parent tab + patch in the
+  // viewer) is fully installed. The install is triggered by every target
+  // event, but it must be a no-op for already-installed viewers: doing
+  // the attach/evaluate round-trips on every unrelated target event
+  // (an OOPIF appearing mid-load, say) starves the SDK's own CDP work
+  // on the shared transport and can make networkidle return early.
+  #pdfInstalledViewers = new Set();
+  // Debounce timers for the PDF shim install, one per profile: target
+  // events arrive in bursts (created, then info-changed once the URL is
+  // set), and the install scans every target, so coalesce them.
+  #pdfInstallTimers = new Map();
   // Sessions where ego lite's automation hooks are enabled: the native
   // browser's egoAutomated domain keeps the session's Runtime domain from
   // reporting console messages, and stock Chromium has no such domain (see
@@ -126,6 +200,27 @@ export class EgoBindings {
         if (targetId) {
           this.#sessions.delete(`${profileId}::${targetId}`);
           this.#forgetTarget(profileId, targetId);
+        }
+      }
+      if (message.method === "Target.targetCreated") {
+        const info = message.params && message.params.targetInfo;
+        // Do NOT gate on the created target's URL: a target is created
+        // before its URL is set (viewer iframes arrive with an empty URL
+        // and only gain the extension URL via targetInfoChanged), so a
+        // URL check here misses exactly the new viewers this shim is for.
+        // The install scans every target itself and is idempotent, so
+        // trigger it for any page/iframe creation and let it decide.
+        if (info && (info.type === "page" || info.type === "iframe")) {
+          this.#schedulePdfViewerInstall(profileId);
+        }
+      }
+      if (message.method === "Target.targetInfoChanged") {
+        const info = message.params && message.params.targetInfo;
+        // A viewer gaining its extension URL, or a page navigating: the
+        // install re-scans, so a document that arrived after the last
+        // install still gets the listener/patch.
+        if (info && (info.type === "page" || info.type === "iframe")) {
+          this.#schedulePdfViewerInstall(profileId);
         }
       }
     };
@@ -179,6 +274,27 @@ export class EgoBindings {
       if (space.targetIds.length !== before) changed = true;
     }
     if (changed) await this.#save();
+    // Viewers created before this process attached (browser already
+    // running): install the PDF download shim for them too.
+    this.#schedulePdfViewerInstall(profileId);
+  }
+
+  /**
+   * Coalesced trigger for #installPdfViewerSupport. Target events arrive
+   * in bursts and the install scans every target, so wait 100ms for the
+   * burst (and for a just-created target's URL/document) to settle, then
+   * run once. Best-effort: never throws.
+   */
+  #schedulePdfViewerInstall(profileId) {
+    const key = profileId || "Default";
+    if (this.#pdfInstallTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      this.#pdfInstallTimers.delete(key);
+      void this.#installPdfViewerSupport(profileId);
+    }, 100);
+    // A pending timer must not keep the CLI process alive on its own.
+    if (typeof timer.unref === "function") timer.unref();
+    this.#pdfInstallTimers.set(key, timer);
   }
 
   /** Binding-layer transport for a profile (spawns that profile's browser). */
@@ -704,17 +820,226 @@ export class EgoBindings {
   // Snapshot / UI helpers
   // ------------------------------------------------------------------
 
-  async #sessionFor(profileId, targetId) {
+  async #sessionFor(profileId, targetId, transport = null) {
     const key = `${profileId || "Default"}::${targetId}`;
     const existing = this.#sessions.get(key);
     if (existing) return existing;
-    const transport = await this.#transportFor(profileId);
-    const { sessionId } = await transport.call("Target.attachToTarget", {
+    const t = transport ?? (await this.#transportFor(profileId));
+    const { sessionId } = await t.call("Target.attachToTarget", {
       targetId,
       flatten: true,
     });
     this.#sessions.set(key, sessionId);
     return sessionId;
+  }
+
+  /**
+   * PDF viewer download shim (Linux port stopgap — see README Known gaps).
+   *
+   * Stock Chromium's built-in PDF viewer saves through
+   * chrome.fileSystem.chooseEntry, a native save dialog that writes the file
+   * directly: no download-manager item is ever created, so the SDK's
+   * waitForEvent("download") can never resolve — headless it auto-cancels
+   * ("User cancelled"), headed it waits on a human. The original app's
+   * viewer download goes through the download manager instead, which is
+   * what the official e2e suite asserts (URL, filename, bytes, hash).
+   *
+   * The shim makes stock Chrome behave that way, without touching the
+   * viewer or the test: when a viewer target appears, its chooseEntry is
+   * redirected to post the PDF URL to the parent tab, and every page tab
+   * carries an inert listener that turns that post into a same-origin
+   * <a download> click — a genuine download-manager download of the same
+   * URL, with the real URL and Content-Disposition filename in the event.
+   *
+   * Both installs are idempotent (window flags) and best-effort: a failure
+   * here must never break normal browsing. Runs on viewer-target creation
+   * and on first connect (viewers created before this process attached).
+   * Each half is also registered with Page.addScriptToEvaluateOnNewDocument,
+   * because a plain evaluate races navigation: the popup tab is still
+   * navigating when its target is created, and a listener evaluated into
+   * the pre-navigation document is wiped before the PDF document arrives.
+   * TODO(browser): remove when the viewer download goes through the
+   * download manager natively.
+   */
+  async #installPdfViewerSupport(profileId) {
+    // Use the cached transport only: this shim must never resurrect a
+    // browser connection. The CLI closes the pool when the script ends
+    // (pool.closeAll), and a debounced install firing after that would
+    // otherwise re-create the transport — a live WebSocket that keeps the
+    // process from exiting. No live transport means nothing to install
+    // into, so just return.
+    const transport = this.#pool.cachedTransport(profileId);
+    if (!transport) return;
+    let targetInfos;
+    try {
+      ({ targetInfos } = await transport.call("Target.getTargets"));
+    } catch {
+      return;
+    }
+    const viewers = (targetInfos || []).filter(
+      (info) =>
+        typeof info.url === "string" &&
+        info.url.startsWith(PDF_VIEWER_URL_PREFIX),
+    );
+    // Only new viewers need work. Unrelated target events (an OOPIF
+    // appearing, a tab navigating) must not re-run the install for
+    // viewers that are already done.
+    const newViewers = viewers.filter(
+      (viewer) => !this.#pdfInstalledViewers.has(viewer.targetId),
+    );
+    if (newViewers.length === 0) return;
+    // Tab listeners first: the viewer patch can fire as soon as it is in.
+    // A plain Runtime.evaluate is not enough: the tab that opens a PDF is
+    // still navigating when its target is created, so a listener evaluated
+    // into the pre-navigation document is wiped by the navigation and the
+    // viewer post then has nobody to hear it (the viewer patch, by
+    // contrast, lives in the viewer document, which is created by the
+    // navigation). Register the listener with
+    // Page.addScriptToEvaluateOnNewDocument as well, so every document the
+    // tab ever loads — including the PDF document that arrives after the
+    // install — carries it. The immediate evaluate covers documents that
+    // are already loaded (first-connect reconcile, pre-existing tabs).
+    //
+    // Install the listener ONLY in the tab that hosts each viewer (the
+    // viewer iframe's parent target). Attaching to every page tab breaks
+    // the SDK's per-page session tracking: the SDK resolves a page's
+    // network sessions from a session it registered itself, and console
+    // suppression is per session, so a binding-owned session on an
+    // unrelated page corrupts both (Page load states, Page automation
+    // hooks). The install must touch nothing but the PDF tab.
+    const byId = new Map(
+      (targetInfos || []).map((info) => [info.targetId, info]),
+    );
+    for (const viewer of newViewers) {
+      const parent =
+        viewer.parentId !== undefined && viewer.parentId !== null
+          ? byId.get(viewer.parentId)
+          : undefined;
+      let listenerOk = false;
+      if (parent && parent.type === "page") {
+        listenerOk = await this.#installPdfListener(
+          transport,
+          profileId,
+          parent,
+        );
+      } else {
+        // Fallback for a viewer with no parent link: PDF tabs by URL.
+        for (const info of targetInfos || []) {
+          if (
+            info.type === "page" &&
+            typeof info.url === "string" &&
+            /\.pdf($|[?#])/i.test(info.url)
+          ) {
+            listenerOk =
+              (await this.#installPdfListener(transport, profileId, info)) ||
+              listenerOk;
+          }
+        }
+      }
+      const patchOk = await this.#installViewerPatch(
+        transport,
+        profileId,
+        viewer.targetId,
+      );
+      // Only mark fully installed when both halves landed; a failure
+      // leaves the viewer for a later trigger to retry.
+      if (listenerOk && patchOk) {
+        this.#pdfInstalledViewers.add(viewer.targetId);
+      }
+    }
+  }
+
+  /**
+   * Install the download listener in one page tab (the PDF tab hosting a
+   * viewer). Returns true when the listener is in place (installed or
+   * already there). Best-effort: never throws.
+   */
+  async #installPdfListener(transport, profileId, info) {
+    try {
+      const sessionId = await this.#sessionFor(
+        profileId,
+        info.targetId,
+        transport,
+      );
+      const evaluated = await transport.call(
+        "Runtime.evaluate",
+        { expression: PDF_DOWNLOAD_LISTENER_SOURCE, returnByValue: true },
+        sessionId,
+      );
+      const value = evaluated && evaluated.result && evaluated.result.value;
+      const injectKey = `${profileId || "Default"}::${info.targetId}::listener`;
+      if (!this.#pdfInjected.has(injectKey)) {
+        try {
+          await transport.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            { source: PDF_DOWNLOAD_LISTENER_SOURCE },
+            sessionId,
+          );
+          this.#pdfInjected.add(injectKey);
+        } catch {
+          // The immediate evaluate above is the fallback; a failed
+          // registration only loses future navigations of this tab.
+        }
+      }
+      return value === "installed" || value === "already";
+    } catch {
+      // Best effort; a missing listener only loses this viewer download.
+      return false;
+    }
+  }
+
+  /**
+   * Install the chooseEntry redirect in one viewer target. The viewer
+   * document may not exist yet at targetCreated time, so retry until the
+   * patch reports installed or the window closes.
+   */
+  async #installViewerPatch(transport, profileId, targetId) {
+    // Register the patch for every future viewer document too, so a viewer
+    // reload cannot drop it (same navigation hazard as the tab listener).
+    const injectKey = `${profileId || "Default"}::${targetId}::patch`;
+    if (!this.#pdfInjected.has(injectKey)) {
+      try {
+        const sessionId = await this.#sessionFor(
+          profileId,
+          targetId,
+          transport,
+        );
+        await transport.call(
+          "Page.addScriptToEvaluateOnNewDocument",
+          { source: PDF_VIEWER_PATCH_SOURCE },
+          sessionId,
+        );
+        this.#pdfInjected.add(injectKey);
+      } catch {
+        // The retry loop below is the fallback for the current document.
+      }
+    }
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        const sessionId = await this.#sessionFor(
+          profileId,
+          targetId,
+          transport,
+        );
+        const evaluated = await transport.call(
+          "Runtime.evaluate",
+          { expression: PDF_VIEWER_PATCH_SOURCE, returnByValue: true },
+          sessionId,
+        );
+        const value =
+          evaluated && evaluated.result && evaluated.result.value;
+        if (value === "patched" || value === "already") return true;
+      } catch {
+        // Target gone or context not ready yet; retry below.
+      }
+      // Unref'd: a stuck retry must not keep the CLI process alive after
+      // the script ends (the install is best-effort).
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 200);
+        if (typeof timer.unref === "function") timer.unref();
+      });
+    }
+    return false;
   }
 
   async snapshot(...args) {

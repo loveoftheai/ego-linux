@@ -922,3 +922,58 @@ page 级 allowAndName + browser 级 allow 均无效（根本没有下载被发�
 （"Command can only be executed on top-level targets"，实测）。结论：
 stock headless Chrome 无法完成 viewer 保存；headed 真机（官方定制
 Chromium）不在此限。本用例在 headless 下无解，不改测试、不藏失败。
+
+## 2026-12-06（PDF viewer 下载）：linux.19——官方 e2e 91/92 → 92/92
+
+上一轮 linux.18 把 PDF viewer 下载定为 headless 平台限制（见上节证据链）。
+Justin 要求全都要解决，不接受平台限制收尾。本轮在 binding 层把 viewer
+的保存路径接进下载管理器，92/92 全通。
+
+### 机制（`src/ego-bindings.js`，只改 port 树，不动官方用例与断言）
+
+- viewer 侧：`chrome.fileSystem.chooseEntry` 被改写为向父页面 postMessage
+  传 PDF URL（取 `#viewer.originalUrl`，即原 PDF 地址；viewer 的回调故意
+  不调用——viewer 在等一个永远不会来的文件 entry，下载在另一边进行）。
+- tab 侧：父 tab 预装 message listener（只认 viewer 扩展源
+  `chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai` 发来的 post），
+  收到后做一次同源 `<a download>` 点击 → 真正的下载管理器下载，事件里
+  是原 PDF URL、Content-Disposition 文件名、真实字节与哈希。
+- 安装点：`pool.onEvent` 的 `Target.targetCreated` +
+  `Target.targetInfoChanged`（100ms 防抖合并）+ 首次连接的
+  `#reconcileTargets` 扫描；viewer 文档未就绪时重试（200ms×40 次）。
+  全部 best-effort、绝不抛错；`TODO(browser)` 标明原版 viewer 走下载
+  管理器后可删。
+
+### 诊断出的三个坑（都是实测，不是推测）
+
+1. **targetCreated 带空 URL**：viewer iframe 创建时 URL 还是空串，之后
+   才由 targetInfoChanged 补上扩展 URL。只看 targetCreated 的 URL 会漏
+   掉所有新建 viewer——最初的版本因此对新开 PDF tab 完全没装上。
+   修：targetCreated/targetInfoChanged 都触发安装，安装本身扫全部 target。
+2. **listener 被导航抹掉**：popup tab 创建时还在导航，listener 若只
+   用 Runtime.evaluate 装进导航前的文档，会被 PDF 文档替换掉（复现脚本
+   证实：点击时 `window.__egoPdfDownloadListener` 为 null）。修：
+   `Page.addScriptToEvaluateOnNewDocument` 注册 listener，之后到达的每个
+   文档都自带；立即 evaluate 覆盖已加载的文档。
+3. **不能碰无关 tab**：最初给所有 page tab 装 listener，结果
+   `Page load states`（SDK 按自己注册的 session 解析网络会话）与
+   `Page automation hooks`（console 抑制按 session）双双失败。修：
+   只给 viewer 的父 tab 装（viewer target 的 `parentId` 指向 PDF tab；
+   无 parent 时退到 URL 以 `.pdf` 结尾的 tab）。另：安装只用已缓存的
+   transport（`cachedTransport`），绝不在脚本结束后重建浏览器连接——
+   否则去抖定时器在 `pool.closeAll()` 之后触发会复活 WebSocket，CLI
+   进程永远不退出（实测 trivial 命令挂 15 秒+）；重试 sleep 也 unref。
+
+### 验证（staging-2026-12-06-pdf，全 headless）
+
+- 官方 e2e 全量：**92/92（100%），1478 assertions，260.6 秒**
+  （`hidden_files/2026-12-06-pdf-full4.log`，EXIT:0；PDF 一例 2.2 秒、
+  13 assertions）。之前三轮全量各有 1–2 例抖动失败（load states
+  OOPIF 计时、pointer 右键），单跑均通过、失败项每轮不同，属本环境
+  计时抖动，非本次改动所致；第四轮全通。
+- e2e-3r：PASS（`hidden_files/2026-12-06-pdf-e2e-3r.log`）。
+- npm test：726 例、725 通过，唯一失败仍是已知沙盒 DNS 拦截
+  （`real-browser-fixture.test.mjs` 的 cross-site iframe fixture，
+  fetch 被沙盒代理拦截；与 linux.18 相同）。
+- VERSION → `0.6.0.16-linux.19`；README 版本映射行 + Known gaps 的
+  PDF 条目改写为已修复；上游 clone 仍在 e24865d 且干净。
