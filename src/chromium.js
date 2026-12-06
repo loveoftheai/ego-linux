@@ -21,6 +21,15 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
+// Desktop Chrome UA presented to pages (see ensureChromium). Part of the
+// browser fingerprint: changing it restarts the browser.
+const DESKTOP_USER_AGENT =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.8059.84 Safari/537.36";
+
+// Window size pinned so the viewport is 800x600 (see the --window-size
+// comment in ensureChromium). Part of the browser fingerprint.
+const WINDOW_SIZE = "800,743";
+
 export const DATA_DIR = join(
   process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"),
   "ego-lite-linux",
@@ -66,6 +75,12 @@ export function userDataDirForProfile(profileId) {
 
 const CANDIDATE_BINARIES = [
   process.env.EGO_CHROMIUM_BIN,
+  // Full Chrome for Testing first: --headless=new behaves like headed
+  // Chrome (real favicon requests, standard Chrome UA without the
+  // HeadlessChrome token, built-in PDF viewer). headless-shell is the
+  // fallback: it never requests declared favicons and its UA is
+  // fingerprintable as HeadlessChrome.
+  join(HERE, "..", "tools", "browsers", "chrome-linux64", "chrome"),
   join(HERE, "..", "tools", "browsers", "chrome-headless-shell-linux64", "chrome-headless-shell"),
   "/opt/meta-chromium/chrome",
   "/usr/bin/chromium",
@@ -253,7 +268,10 @@ export async function ensureChromium({ profileId = "Default", headed = false } =
         browserInfo &&
         browserInfo.relayPort === relayPort &&
         browserInfo.proxyBypassList === wantBypass &&
-        browserInfo.siteIsolation === true
+        browserInfo.siteIsolation === true &&
+        browserInfo.binary === findChromiumBinary() &&
+        browserInfo.userAgent === DESKTOP_USER_AGENT &&
+        browserInfo.windowSize === WINDOW_SIZE
       ) {
         return {
           port: existingPort,
@@ -310,6 +328,18 @@ export async function ensureChromium({ profileId = "Default", headed = false } =
   if (existsSync("/etc/ssl/certs/hatch-egress-ca.pem")) {
     args.push("--ignore-certificate-errors");
   }
+  // Pin the window so the viewport is 800x600, the size the suite (and the
+  // old headless-shell) used. Stock --headless=new keeps 143px of browser UI
+  // (toolbar etc.) above the viewport: --window-size=800,600 yields a
+  // 800x457 viewport, while 800x743 yields exactly 800x600. Without this,
+  // pages lay out in a 780x437 viewport and below-the-fold elements break
+  // click/drag/wheel cases that passed at 800x600.
+  args.push(`--window-size=${WINDOW_SIZE}`);
+  // headless runs (both --headless=new and headless-shell) brand
+  // themselves HeadlessChrome, which UA sniffing can identify; the original
+  // ego lite app is a headed desktop browser with a plain Chrome UA.
+  // Keep the version in step with the pinned Chrome build (155.0.8059.84).
+  args.push(`--user-agent=${DESKTOP_USER_AGENT}`);
   if (headless && !binary.includes("headless-shell")) {
     args.splice(2, 0, "--headless=new");
   }
@@ -334,6 +364,8 @@ export async function ensureChromium({ profileId = "Default", headed = false } =
             port,
             proxyBypassList: relayPort ? "127.0.0.1,localhost,::1" : "",
             siteIsolation: true,
+            userAgent: DESKTOP_USER_AGENT,
+            windowSize: WINDOW_SIZE,
           }),
         );
         return {

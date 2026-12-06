@@ -46,22 +46,25 @@ Verified against the upstream interface (October 2026, see `docs/implementation-
 | `0.6.0.16-linux.14` (`VERSION`) | linux.13 + upstream `origin/release/v2.3.0` head `ff32478` (2026-11-30, merge of `origin/dev` `b692ba1` + 13 commits; direct successor of the linux.13 base `82c29f5`, no v2.3.0 tag yet — latest tag still `v2.2.1` `f499162`); SDK changes — snapshot first line reduced to the Page it shows (round status line now carries the space summary), `label` accepted on non-pointer actions, snapshot stable locators no longer re-validated, slow wheel input falls back to programmatic scroll, round-status refresh failures explain why a space is `unknown`, task-space label in error messages, cross-site fixture iframes served from `ego-e2e.localhost`, SKILL.md usage guide rewritten; SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
 | `0.6.0.16-linux.15` (`VERSION`) | linux.14 + upstream `origin/release/v2.3.0` head `9dc590c` (2026-11-30, 3 commits; direct successor of the linux.14 base `ff32478`, no v2.3.0 tag yet — latest tag still `v2.2.1` `f499162`); SDK changes — `Page.waitForLoadState()` now also accepts the state inside the options object (`waitForLoadState({ state, timeout })`, same positional behavior), `claimTaskSpace` summary reworded, SKILL.md waiting guidance rewritten (waiting is conditional again, default to one Page, message-continues-goal clarified); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
 | `0.6.0.16-linux.16` (`VERSION`) | linux.15 + upstream beta tag `v2.3.0-beta.1` `31ad301` (2026-12-01, Merge PR #836 of `release/v2.3.0`; direct successor of the linux.15 base `9dc590c`, +3 commits; also `origin/dev` HEAD, `origin/main` still `56589ea8` 2026-11-26); SDK changes — round status suggests reusing a Page once the task has five open (`createdInTask` plumbing in `page-model.ts`, `reuseHint` in `round-status.ts`, +2 tests), SKILL.md "Using several Pages" rewritten (reuse a finished Page with `goto()`, keep at most five open); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
-| `0.6.0.16-linux.17` (`VERSION`) | linux.16 + upstream `origin/dev` head `f35c165` (2026-12-04, Merge PR #873; direct successor of the linux.16 base `31ad301`, +14 commits; latest beta tag still `v2.3.0-beta.1` `31ad301`; `origin/main` head `1d6c2e6` 2026-12-04 is date-newer but on the v2.2.1 line — its SDK tree predates the v2.3.0 refactors already in the port, so it is not a forward target); SDK changes — site-learning runtime removed (`src/learning/*` deleted, `siteSkills`/`learnContext`/`runSiteTool` helpers gone, bundled site learnings removed from the entry Skill and the build, `validate:site-skills` script dropped), e2e page-wheel target kept off the nested scroller (PR #862), `npm ci`/`npm run e2e` made to run on Windows (PR #863), e2e runner now invokes `node scripts/build.mjs` directly, `prepare` now installs git hooks via `install-git-hooks.mjs`, plugins npm version bumped to 1.0.1 (not consumed by the port); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` || `-linux.N` suffix | Linux-port revision, bumped on every port-side change |
+| `0.6.0.16-linux.17` (`VERSION`) | linux.16 + upstream `origin/dev` head `f35c165` (2026-12-04, Merge PR #873; direct successor of the linux.16 base `31ad301`, +14 commits; latest beta tag still `v2.3.0-beta.1` `31ad301`; `origin/main` head `1d6c2e6` 2026-12-04 is date-newer but on the v2.2.1 line — its SDK tree predates the v2.3.0 refactors already in the port, so it is not a forward target); SDK changes — site-learning runtime removed (`src/learning/*` deleted, `siteSkills`/`learnContext`/`runSiteTool` helpers gone, bundled site learnings removed from the entry Skill and the build, `validate:site-skills` script dropped), e2e page-wheel target kept off the nested scroller (PR #862), `npm ci`/`npm run e2e` made to run on Windows (PR #863), e2e runner now invokes `node scripts/build.mjs` directly, `prepare` now installs git hooks via `install-git-hooks.mjs`, plugins npm version bumped to 1.0.1 (not consumed by the port); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` || `0.6.0.16-linux.18` (`VERSION`) | linux.17 + 1:1 fix round (2026-12-06, no upstream change; same dev head `f35c165`): popup adoption via openerId in the binding layer, dialog/alertdialog refs, cross-origin iframe subtree frameId resolution (CITRO-5220), egoAutomated ping/enable/disable emulation, full Chrome for Testing 155.0.8059.84 as the default browser (desktop UA, real favicon requests, `--window-size=800,743` for a true 800x600 viewport), Linux paste via the page Async Clipboard API, PDF download event routing to the page root, waitForURL/waitForEvent unhandled-rejection guard, launcher `--help` no longer executes commands, README `gotoUrl` correction; official e2e 82/92 → 91/92 (only the headless PDF viewer download remains, see Known gaps); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
+| `-linux.N` suffix | Linux-port revision, bumped on every port-side change |
 
 This repository tracks upstream `citrolabs/ego-lite` and is updated when upstream changes.
 See "Sync policy" below.
 
 ## Quickstart
 
-Requirements: Node.js >= 22 and a Chromium or Chrome build (headless shell works for most
-tasks; headed mode needs a full Chrome build).
+Requirements: Node.js >= 22 and a Chromium or Chrome build (full Chrome for
+Testing is bundled under `tools/browsers/` and used by default; plain
+headless-shell also works but never requests declared favicons and brands
+itself HeadlessChrome; headed mode needs a full Chrome build).
 
 ```sh
 git clone https://github.com/loveoftheai/ego-linux.git
 cd ego-linux
 ./bin/ego-browser --version
 ./bin/ego-browser skill          # print the usage guide
-./bin/ego-browser nodejs -e 'await ego.goto("https://example.com"); console.log(await ego.snapshot())'
+./bin/ego-browser nodejs -e 'await gotoUrl("https://example.com"); console.log(await snapshot())'
 ```
 
 Install the agent skill into your agent setup:
@@ -119,8 +122,31 @@ hand-edit it — port changes belong in `src/` and `ego-browser`.
 ## Known gaps (non-blocking)
 
 - `animationHighlightMouseToPosition` is an empty implementation in headless mode.
-- `includeActionMarks` is not implemented.
-- Headed mode requires a full Chrome build.
+- `includeActionMarks` is accepted and ignored — exactly like upstream: the SDK
+  declares the option (`public-api-schema.ts`, default `true`) but no code anywhere
+  consumes it to add marks to snapshot text, and the official suite's snapshot
+  assertions contain no marks. Inventing a mark format would break existing
+  exact-match assertions, so the port keeps the upstream behavior.
+- `page.fill()` (and `goto`/`reload`/`selectOption`) accept a `label` option and
+  ignore it — declared in the SDK itself (`ignoresLabel: true` in
+  `public-api-schema.ts`), not a port deviation.
+- `page.keyboard.paste()` works on Linux through the page's Async Clipboard API
+  (headless Linux has no system clipboard service); see implementation notes.
+- Headed mode requires a full Chrome build. The default browser is the full
+  Chrome for Testing 155.0.8059.84, downloaded locally into `tools/browsers/`
+  (excluded from the repo and from sync pushes — the repo itself ships no
+  browser; fetch it from
+  `https://storage.googleapis.com/chrome-for-testing-public/155.0.8059.84/linux64/chrome-linux64.zip`).
+  It requests declared favicons, renders the built-in PDF viewer, and presents
+  a standard desktop Chrome user agent; plain headless-shell remains the fallback.
+- Chromium PDF viewer download does not work headless: the viewer's Save path is
+  `chrome.fileSystem.chooseEntry({type:"saveFile"})`, a native save dialog that
+  headless Chrome auto-cancels (`"User cancelled"`, verified by a direct call
+  and with `--use-fake-ui-for-file-chooser`), so no download is ever started.
+  This is a headless-platform limit, not a port bug; the official e2e case
+  `Page Chromium PDF viewer download` fails on the port for this reason only
+  (91/92). Headed Chrome is unaffected in principle — the dialog needs a human
+  Save click.
 
 ## Sync policy
 

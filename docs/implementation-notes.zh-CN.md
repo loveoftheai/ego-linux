@@ -799,3 +799,126 @@ Port 侧：
   assertions 后才在 right-click 步骤失败（linux.14 在 wheel 步骤 7
   assertions 即失败），非回归。详见 progress.md。
 - VERSION：`0.6.0.16-linux.17`。
+
+## 2026-12-06（1:1 修复）：linux.18——官方 e2e 82/92 → 91/92，弹窗/paste/子树/视口全修
+
+背景：Justin 2026-12-06 要求与官网 1:1、官方 e2e 全套 92 例全通。基线
+（2026-12-06 全面测试，headless-shell）：82/92，最大缺口是弹窗基本不可用。
+本轮逐项修、逐项在 staging 验证：fix1 86/92 → fix2 88/92 → fix3（三例输入
+用例）全通 → 最终全量 91/92，仅剩 PDF viewer 下载一例，系 headless 平台
+限制（见末节），有完整证据链。
+
+### 弹窗认领（port 绑定层，`src/ego-bindings.js`）
+根因：`listTabs()` 只返回 `space.targetIds`；Chromium 建的 window.open /
+target=_blank target 不在其中，而 SDK 的 receipt（`#watchPopups`）、
+`waitForEvent("popup")`、后台发现（`#adoptCreatedPopups` /
+`#handleBrowserEvent`）三路都以 listTabs 为准。修：listTabs 时用
+`Target.getTargets` 的 `openerId` 把本 space 页面打开的 popup 收编进
+`space.targetIds` 并持久化（fixpoint 循环，popup 套 popup 同批收编；无
+opener 或 opener 属别的 space 的一律不认领）。传输层本身没问题：
+cdp-transport 会把全部非 binding 消息（含 browser-level 事件）转发给
+`onCDPMessage`；`Target.setDiscoverTargets` 原样转发；
+`Target.targetCreated` 会分发给 browserEventSubscribers。
+
+### dialog 无 ref（`src/snapshot.js`）
+`ACTIONABLE_ROLES` 增加 `dialog` / `alertdialog`。探针证实 dialog 节点 AX
+属性含 `focusable: true`；全套件只有 page-ref-workflows 用 role=dialog /
+tabindex，别处不受 ref 编号影响。
+
+### 跨域 iframe 子树 host 碰撞 CITRO-5220（`src/snapshot.js`）
+`buildSnapshot` 现在认 `options.frameId`（SDK 在 page-model.ts:2271/2283
+确会传）。新增 `findAxNodeInFrame`：主 frame 走主 AX 树；in-process 子帧
+用 `getFullAXTree({frameId})`；OOPIF 按 frameId 精确认领——逐个 attach
+属于本页的 iframe target、读其会话 frame 树的根 frame id 比对（与 graft
+盖章的 frameId 同源），再取其 AX 树找节点。关键发现：`Page.getFrameTree`
+在 page 会话里根本不列 OOPIF 子帧（实测 childFrames 缺失），早期版本因
+此直接 return null；且 OOPIF 的 AX 树绝不能向 page 会话索取（会撞 host
+同 id 节点）。无 frameId 时保持原行为（主树优先、跨 frame 歧义报错）。
+
+### egoAutomated 仿真（`src/ego-bindings.js`）
+stock Chromium 没有该定制域。binding 层在 `sendCDPMessage` 内仿真：
+ping 回 `{result:"pong"}`；enable 时装与 SDK fallback 同源的 masking 脚本、
+将会话记入 console 抑制集、回成功；disable 时清除抑制、回成功；其余
+egoAutomated.* 方法仍转发给浏览器（照旧失败）。consoleAPICalled 事件在
+`onRuntimeMessage` 处按会话过滤。已核对 load-states 用例的交互：该用例
+先调 `egoAutomated.disable` 才要求 console marker 可见，quietPage 即
+同一已 disable 的 page，故仿真与之不矛盾。masking 脚本补
+`else if(!window.chrome.runtime){window.chrome.runtime={};}`——全 Chrome
+的 `window.chrome` 存在但无 runtime，旧守卫会跳过（worktree SDK fallback
+同段同步改）。
+
+### 浏览器底座：全量 Chrome + UA + 视口（`src/chromium.js`）
+- 全量 Chrome for Testing 155.0.8059.84（`tools/browsers/chrome-linux64/`，
+  本地下载，不进仓库）排在候选首位，`--headless=new`，headless-shell 兜底；
+  复用指纹加 `binary` 比对，换底座即重启。目的：真实 favicon 请求、标准
+  UA、内置 PDF viewer。
+- UA：即使 `--headless=new` 也发 `HeadlessChrome/155.0.0.0`（实测）。启动
+  时加 `--user-agent=` 桌面 Chrome 155.0.8059.84（版本与 pinned 构建同步），
+  记入浏览器指纹。
+- 视口：`--headless=new` 保留 143px 浏览器 UI，默认窗口 780x580 → 视口
+  780x437，导致 click/drag/wheel 三例失败（基线 headless-shell 是
+  800x600）。加 `--window-size=800,743`，实测视口恰好 800x600；windowSize
+  同样记入指纹。
+
+### Linux paste（worktree 源码补丁，仿照已有两处 Linux 补丁模式）
+`clipboard.ts` 新增 `beginLinuxClipboardTransaction(input, cdp)`：走页内
+Async Clipboard API（headless Linux 无 X/Wayland 系统剪贴板）——read 快照
+旧内容（按类型 base64 保存）、write 写 text/html、finish 写回；读不到时
+finish 报 `"changed"` 而不让 paste 失败；`awaitPromise: true` 是关键
+（否则拿到 Promise 对象）。`page-keyboard.ts` 的 `paste()` 在
+`platform === "linux"` 时经 `withTemporaryClipboardText` 的
+`beginTransaction` 覆盖传入，仍走同一序列化/恢复管线；
+`ClipboardTransactionOptions` 改为导出。单元测试 3 个新用例（fake page
+clipboard），`src/clipboard.test.mjs` 15/15 通过。另修：空快照（saved=[]）
+时 finish 应报 `"changed"` 而非写空数组报 `"restored"`。
+
+### PDF viewer 下载事件路由（worktree `browser-runtime.ts`）
+下载事件分发处：`Page.downloadWillBegin` / `Page.downloadProgress` 额外
+分发给 `pageRootTargetId` 的订阅者（与 dialog 的整页树处理同一模式）。
+viewer 的下载按钮在扩展 OOPIF iframe 里，其事件发在该 iframe 会话上，
+page 的 waiter 原先永远等不到。此修复本身正确，予以保留；但本轮 PDF 用例
+仍失败，原因在下一节（与路由无关）。
+
+### waitForURL / waitForEvent 的 arm 保护（worktree `page-model.ts`）
+官方“先 arm 再动作”写法下，动作若挂住、arm 的 wait 先超时，其 rejection
+无人接 → Node 以 ERR_UNHANDLED_REJECTION 退出。修：waitForURL 由 async
+方法改为返回受保护 promise 的普通方法（IIFE + 静默 catch，await 时仍正常
+抛超时错）；waitForEvent("popup") 的 new Promise 与 #waitForDownload 的
+async IIFE 同样挂静默 catch。
+
+### Launcher --help（port 自有 `ego-browser`，与 vendor 无关）
+`parseGlobal` 会把任意位置的 `--help` / `-h` 剥掉置 `help=true`，但 main()
+只在无命令时显示帮助，于是 `skill --help` 打印指南全文、`import --help`
+报 `no --browser given`、`upgrade --help` 直接执行真升级（危险）。修：
+main() 里 `parsed.help` 为真且有命令时显示 `HELP_TOPICS[command]` 而不
+执行。`skill foo` 的报错改为 `Unknown skill argument: foo (usage: ...)`。
+（另：`upgrade --help` 曾在 2026-12-06 测试中真执行升级并移动上游 clone
+HEAD，已恢复到 e24865d；不要带 --help 碰 upgrade 的旧版本。）
+
+### 文档类
+- README 的 `await ego.goto(...)` 改为裸 `gotoUrl(...)` + `snapshot()`；
+  requirements 改为全 Chrome 默认；Known gaps 更新：includeActionMarks 与
+  fill label 写清是上游行为（全仓无任何消费 includeActionMarks 的代码，
+  其默认 true 的快照断言里无任何 mark；`ignoresLabel: true` 在
+  public-api-schema.ts:202/221/509/520），不是移植 gap。
+- `ego-browser` 不在 PATH 上：`~/.local/bin/ego-browser` 符号链接其实已存在
+  （2026-10-20 建），`command -v` 失败是因为本机 PATH 里没有
+  `~/.local/bin`，属环境事项，不改代码。
+
+### 仍失败的一例：PDF viewer 下载（headless 平台限制，证据链）
+点击本身没问题（binding 层 input 日志：正确点在 Download 按钮中心
+676,28；扩展文档的 click recorder 证实命中 CR-ICON-BUTTON；CSS 选择器
+`cr-icon-button#save[iron-icon$='download']` 经 querySelectorAll 核对只匹
+配真 Download 按钮，Drive 按钮的 iron-icon 是
+`pdf-save-to-drive:add-to-drive`）。viewer 保存路径是
+`chrome.fileSystem.chooseEntry({type:"saveFile"})`
+（pdf_viewer_wrapper.js 的 selectFileAndGetWriter_，
+pdfUseShowSaveFilePicker_=false），即原生保存对话框；headless 下该调用
+约 800–900ms 后直接回 `"User cancelled"`（直接调用实测，加
+`--use-fake-ui-for-file-chooser` 也一样），viewer 代码显式吞掉该错误 →
+保存静默失败、从不产生下载。downloadWillBegin 从未到达 binding；
+page 级 allowAndName + browser 级 allow 均无效（根本没有下载被发起）。
+`Page.setDownloadBehavior` 在非顶层 target 上会被 Chrome 拒绝
+（"Command can only be executed on top-level targets"，实测）。结论：
+stock headless Chrome 无法完成 viewer 保存；headed 真机（官方定制
+Chromium）不在此限。本用例在 headless 下无解，不改测试、不藏失败。

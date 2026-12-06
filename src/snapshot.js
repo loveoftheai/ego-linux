@@ -53,6 +53,11 @@ const ACTIONABLE_ROLES = new Set([
   "slider",
   "spinbutton",
   "iframe",
+  // Dialog windows are interactive containers: the native snapshot gives
+  // them a ref (the e2e suite roots subtree snapshots at a dialog ref),
+  // and alertdialog is the same family.
+  "dialog",
+  "alertdialog",
 ]);
 
 const ZERO_WIDTH_OR_SPACE = /^[\s​‌‍⁠﻿]*$/;
@@ -190,39 +195,79 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
   let subtreeById = byId;
   let subtreeFrameId = null;
   if (scope === "subtree") {
-    let target = axNodes.find(
-      (node) => node.backendDOMNodeId === options.root,
-    );
-    if (!target) {
-      const found = await findAxNodeAcrossFrames(
+    // The SDK names the owning frame (options.frameId) when the root ref
+    // comes from an iframe: backendNodeIds are only unique per renderer,
+    // and native snapshot prefers the main document when an id exists in
+    // both (CITRO-5220). Without the frame the main-tree lookup below
+    // expands an unrelated host node with the same id.
+    if (typeof options.frameId === "string" && options.frameId.length > 0) {
+      const framed = await findAxNodeInFrame(
         transport,
         sessionId,
+        options.frameId,
         options.root,
       );
-      if (found.length === 0) {
+      if (!framed) {
         throw snapshotError(
-          `ego.snapshot() subtree root backendNodeId ${options.root} was not found.`,
+          `ego.snapshot() subtree root backendNodeId ${options.root} was not found in frame ${options.frameId}.`,
           "EGO_SNAPSHOT_FAILED",
         );
       }
-      if (found.length > 1) {
-        throw snapshotError(
-          `ego.snapshot() subtree root backendNodeId ${options.root} is ambiguous across ${found.length} frames.`,
-          "EGO_SNAPSHOT_FAILED",
+      if (framed.inMainTree) {
+        const target = axNodes.find(
+          (node) => node.backendDOMNodeId === options.root,
         );
+        if (!target) {
+          throw snapshotError(
+            `ego.snapshot() subtree root backendNodeId ${options.root} was not found in frame ${options.frameId}.`,
+            "EGO_SNAPSHOT_FAILED",
+          );
+        }
+        const converted = convert(target, byId, false);
+        forest = [{ role: "root", name: "", children: converted }];
+      } else {
+        const converted = convert(framed.node, framed.byId, false);
+        walk(converted, (n) => {
+          if (n.frameId === undefined) n.frameId = framed.frameId;
+        });
+        forest = [{ role: "root", name: "", children: converted }];
+        subtreeFrameId = framed.frameId;
       }
-      target = found[0].node;
-      subtreeById = found[0].byId;
-      subtreeFrameId = found[0].frameId;
+    } else {
+      let target = axNodes.find(
+        (node) => node.backendDOMNodeId === options.root,
+      );
+      if (!target) {
+        const found = await findAxNodeAcrossFrames(
+          transport,
+          sessionId,
+          options.root,
+        );
+        if (found.length === 0) {
+          throw snapshotError(
+            `ego.snapshot() subtree root backendNodeId ${options.root} was not found.`,
+            "EGO_SNAPSHOT_FAILED",
+          );
+        }
+        if (found.length > 1) {
+          throw snapshotError(
+            `ego.snapshot() subtree root backendNodeId ${options.root} is ambiguous across ${found.length} frames.`,
+            "EGO_SNAPSHOT_FAILED",
+          );
+        }
+        target = found[0].node;
+        subtreeById = found[0].byId;
+        subtreeFrameId = found[0].frameId;
+      }
+      const converted = convert(target, subtreeById, false);
+      // Tag refs from a non-main frame so they bind to the right document.
+      if (subtreeFrameId) {
+        walk(converted, (n) => {
+          if (n.frameId === undefined) n.frameId = subtreeFrameId;
+        });
+      }
+      forest = [{ role: "root", name: "", children: converted }];
     }
-    const converted = convert(target, subtreeById, false);
-    // Tag refs from a non-main frame so they bind to the right document.
-    if (subtreeFrameId) {
-      walk(converted, (n) => {
-        if (n.frameId === undefined) n.frameId = subtreeFrameId;
-      });
-    }
-    forest = [{ role: "root", name: "", children: converted }];
   } else {
     const converted = convert(rootAx, byId, false);
     const tree =
@@ -707,6 +752,122 @@ async function graftInProcessFrames(transport, sessionId, forest, convert) {
     });
     iframeNode.children = grafted;
   }
+}
+
+/**
+ * Find an AX node by backendDOMNodeId inside one named frame (the SDK
+ * passes options.frameId for subtree roots that live in an iframe).
+ * Returns { inMainTree: true } when frameId is the page's root frame,
+ * { node, byId, frameId } for a child frame, or null when the frame or the
+ * node is not found. In-process frames answer getFullAXTree({ frameId })
+ * on the page session; out-of-process frames need their own iframe-target
+ * session (matched by the frame's URL, scoped to this page's frames).
+ */
+async function findAxNodeInFrame(transport, sessionId, frameId, backendNodeId) {
+  let frameTree;
+  try {
+    const ft = await transport.call("Page.getFrameTree", {}, sessionId);
+    frameTree = (ft && (ft.frameTree || ft.result?.frameTree)) || null;
+  } catch {
+    return null;
+  }
+  if (!frameTree) return null;
+  let frameEntry = null;
+  const pageFrameIds = new Set();
+  const collect = (node) => {
+    if (node && node.frame && typeof node.frame.id === "string") {
+      pageFrameIds.add(node.frame.id);
+      if (node.frame.id === frameId) frameEntry = node.frame;
+    }
+    for (const child of (node && node.childFrames) || []) collect(child);
+  };
+  collect(frameTree);
+  if (frameEntry && frameTree.frame && frameTree.frame.id === frameId) {
+    return { inMainTree: true };
+  }
+  if (frameEntry) {
+    // In-process child frame: its AX tree is reachable from the page session.
+    try {
+      const axResult = await transport.call(
+        "Accessibility.getFullAXTree",
+        { frameId },
+        sessionId,
+      );
+      const nodes = (axResult && axResult.nodes) || [];
+      const node = nodes.find((n) => n.backendDOMNodeId === backendNodeId);
+      if (node) {
+        const byId = new Map();
+        for (const n of nodes) byId.set(n.nodeId, n);
+        return { node, byId, frameId };
+      }
+    } catch {
+      // Not an in-process frame (or the frame is gone): try the OOPIF path.
+    }
+    return null;
+  }
+  // Out-of-process frame: the page session's frame tree does not list OOPIF
+  // children at all, so the frame cannot be found there — and its AX tree is
+  // unreachable from the page session (asking for it could match a host node
+  // carrying the same frame-local id). Identify the OOPIF by its own frame
+  // id instead: attach each iframe target belonging to this page and read the
+  // frame id from that session's frame tree, the same id the graft stamps on
+  // the node's frameId. The set grows as OOPIFs report their ids, so nested
+  // OOPIFs (parent = outer OOPIF's frame) keep matching.
+  let targetInfos = [];
+  try {
+    const result = await transport.call("Target.getTargets");
+    targetInfos = (result.targetInfos || []).filter(
+      (info) => info.type === "iframe",
+    );
+  } catch {
+    return null;
+  }
+  const belongsToPage = (info) => {
+    if (pageFrameIds.size === 0) return true;
+    const parent = info.parentFrameId || info.parentId;
+    return typeof parent === "string" && pageFrameIds.has(parent);
+  };
+  for (const info of targetInfos) {
+    if (!belongsToPage(info)) continue;
+    let oopifSession = null;
+    try {
+      const attached = await transport.call("Target.attachToTarget", {
+        targetId: info.targetId,
+        flatten: true,
+      });
+      oopifSession = attached.sessionId;
+      if (!oopifSession) continue;
+      const ft = await transport
+        .call("Page.getFrameTree", {}, oopifSession)
+        .catch(() => null);
+      const ownFrameId = (ft && (ft.frameTree || ft.result?.frameTree)?.frame?.id) || null;
+      if (typeof ownFrameId === "string") pageFrameIds.add(ownFrameId);
+      if (ownFrameId !== frameId) continue;
+      await transport
+        .call("Accessibility.enable", {}, oopifSession)
+        .catch(() => {});
+      const axResult = await transport.call(
+        "Accessibility.getFullAXTree",
+        {},
+        oopifSession,
+      );
+      const nodes = (axResult && axResult.nodes) || [];
+      const node = nodes.find((n) => n.backendDOMNodeId === backendNodeId);
+      if (!node) return null;
+      const byId = new Map();
+      for (const n of nodes) byId.set(n.nodeId, n);
+      return { node, byId, frameId };
+    } catch {
+      continue;
+    } finally {
+      if (oopifSession) {
+        await transport
+          .call("Target.detachFromTarget", { sessionId: oopifSession })
+          .catch(() => {});
+      }
+    }
+  }
+  return null;
 }
 
 /**

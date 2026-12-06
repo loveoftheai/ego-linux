@@ -247,7 +247,7 @@ function resolveSdkDir(explicitSdkPath) {
 function cmdSkill(args) {
   const { flags, positionals } = splitCommandFlags(args, { evalAllowed: false });
   if (positionals.length > 0) {
-    fail(`ego-browser usage guide not found: ${positionals[0]}`);
+    fail(`Unknown skill argument: ${positionals[0]} (usage: ego-browser skill [--sdk-path <dir>])`);
   }
   const { dir, source } = resolveSdkDir(flags.sdkPath);
   const guidePath = guidePathForSdkDir(dir);
@@ -655,8 +655,14 @@ async function main() {
     out(`ego-browser ${VERSION}`);
     return;
   }
-  if (parsed.help && !parsed.command) {
-    out(HELP_GENERAL);
+  if (parsed.help) {
+    // --help/-h anywhere (including after a subcommand) shows that
+    // command's help instead of executing it. Previously parseGlobal
+    // stripped --help and the command ran anyway: `skill --help` printed
+    // the guide, `import --help` errored, and `upgrade --help` really
+    // ran an upgrade.
+    const topic = parsed.command ? HELP_TOPICS[parsed.command] : null;
+    out(topic || HELP_GENERAL);
     return;
   }
   if (!parsed.command) {

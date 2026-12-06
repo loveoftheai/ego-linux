@@ -99,6 +99,11 @@ export class EgoBindings {
   #state;
   #selectedId = null;
   #sessions = new Map(); // `${profileId}::${targetId}` -> binding-owned CDP sessionId
+  // Sessions where ego lite's automation hooks are enabled: the native
+  // browser's egoAutomated domain keeps the session's Runtime domain from
+  // reporting console messages, and stock Chromium has no such domain (see
+  // the egoAutomated emulation in sendCDPMessage below).
+  #egoAutomationSessions = new Set();
   #saveQueue = Promise.resolve();
   #profilesCache = null;
 
@@ -110,7 +115,9 @@ export class EgoBindings {
       if (typeof this.onCDPMessage === "function") {
         // Delivered asynchronously through the event loop, like the native
         // side. (The pool already defers via queueMicrotask.)
-        this.onCDPMessage(text);
+        if (!this.#isSuppressedAutomationEvent(text)) {
+          this.onCDPMessage(text);
+        }
       }
     };
     pool.onEvent = (message, profileId) => {
@@ -274,6 +281,109 @@ export class EgoBindings {
       };
     }
     return { space };
+  }
+
+  /**
+   * Whether a runtime event is a console message from a session whose
+   * automation hooks are enabled. The native egoAutomated domain keeps such
+   * messages from reaching the session (pages can observe CDP through
+   * console serialization); the emulation drops them here, before the SDK
+   * buffers them into page.events(). egoAutomated.disable clears the
+   * session from the set, restoring the flow.
+   */
+  #isSuppressedAutomationEvent(text) {
+    let message;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      return false;
+    }
+    return (
+      message.method === "Runtime.consoleAPICalled" &&
+      typeof message.sessionId === "string" &&
+      this.#egoAutomationSessions.has(message.sessionId)
+    );
+  }
+
+  /**
+   * Emulate the ego lite browser's custom `egoAutomated` CDP domain, which
+   * exists only in the original custom Chromium build. Stock Chromium
+   * rejects it, so the SDK's enableEgoAutomation() falls back to a
+   * new-document masking script — but then `egoAutomated.ping` fails and
+   * console messages keep flowing, which the e2e suite asserts against.
+   * The binding answers the domain itself:
+   *   - enable: install the same masking script the SDK fallback would
+   *     install, mark the session console-suppressed, report success;
+   *   - ping: report { result: "pong" };
+   *   - disable: clear the session's suppression, report success.
+   * Any other egoAutomated.* method is forwarded to the browser, which
+   * rejects it exactly as stock Chromium does today.
+   */
+  #handleEgoAutomated(parsed) {
+    const method = parsed.method;
+    const sessionId =
+      typeof parsed.sessionId === "string" ? parsed.sessionId : undefined;
+    const reply = (payload) => {
+      const text = JSON.stringify({
+        id: parsed.id,
+        ...(sessionId ? { sessionId } : {}),
+        ...payload,
+      });
+      queueMicrotask(() => {
+        if (typeof this.onCDPMessage === "function") {
+          try {
+            this.onCDPMessage(text);
+          } catch {
+            // Response delivery must not break the sender.
+          }
+        }
+      });
+    };
+    if (method === "egoAutomated.ping") {
+      reply({ result: { result: "pong" } });
+      return true;
+    }
+    if (method === "egoAutomated.enable" && sessionId) {
+      // Same masking script as the SDK's fallback in browser-runtime.ts
+      // (Linux port patch): modern Chromium sets navigator.webdriver
+      // whenever a DevTools client is attached, and the console.debug
+      // getter probe fires because Runtime.enable stays on.
+      const space = this.#selectedSpace();
+      const install = (transport) => {
+        transport
+          .call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+              source:
+                "Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});" +
+                "try{Object.defineProperty(console,'debug',{value:console.debug,writable:true,configurable:false});" +
+                "Object.defineProperty(console,'clear',{value:console.clear,writable:true,configurable:false});}catch(e){}" +
+                // Full Chrome defines window.chrome (loadTimes/csi/app) but
+                // no runtime; headless-shell leaves it undefined. Cover both
+                // so window.chrome.runtime always exists, like the original.
+                "if(!window.chrome){window.chrome={runtime:{}};}else if(!window.chrome.runtime){window.chrome.runtime={};}",
+              runImmediately: true,
+            },
+            sessionId,
+          )
+          .catch(() => {});
+      };
+      const cached =
+        space && this.#pool.cachedTransport(space.profileId || "Default");
+      if (cached) install(cached);
+      else if (space) {
+        this.#transportFor(space.profileId).then(install, () => {});
+      }
+      this.#egoAutomationSessions.add(sessionId);
+      reply({ result: {} });
+      return true;
+    }
+    if (method === "egoAutomated.disable" && sessionId) {
+      this.#egoAutomationSessions.delete(sessionId);
+      reply({ result: {} });
+      return true;
+    }
+    return false;
   }
 
   // ------------------------------------------------------------------
@@ -550,6 +660,31 @@ export class EgoBindings {
       await this.#save();
     }
     const infos = await this.#targetInfoMap(transport);
+    // Adopt popup targets opened by this space's pages. A window.open() /
+    // target=_blank target is created by Chromium outside the binding's own
+    // createTab path, so it is not in space.targetIds yet — but the native
+    // binding reports it as a tab of the opener's space (TargetInfo.openerId
+    // names the opener), and the SDK's popup receipts, popup waiter and
+    // background discovery all require it to appear in listTabs(). Without
+    // this, popups were invisible to task.tabs() and could never be adopted.
+    // Scoping is by opener chain only: a target with no opener, or an opener
+    // from another space, is never claimed. Repeat to a fixpoint so a popup
+    // opened by a popup is adopted in the same pass.
+    let adoptedAny = false;
+    let adopted = true;
+    while (adopted) {
+      adopted = false;
+      for (const info of infos.values()) {
+        if (info.type !== "page") continue;
+        if (space.targetIds.includes(info.targetId)) continue;
+        if (info.openerId && space.targetIds.includes(info.openerId)) {
+          space.targetIds.push(info.targetId);
+          adopted = true;
+          adoptedAny = true;
+        }
+      }
+    }
+    if (adoptedAny) await this.#save();
     const tabs = [];
     space.targetIds.forEach((targetId, index) => {
       const info = infos.get(targetId);
@@ -672,6 +807,22 @@ export class EgoBindings {
         "EGO_TASK_SPACE_USER_IN_CONTROL",
       );
       return undefined;
+    }
+    // The egoAutomated domain is emulated by the binding itself (stock
+    // Chromium has no such domain); answer it here instead of forwarding
+    // the call to the browser, where it would fail with "wasn't found".
+    try {
+      const parsed = JSON.parse(message);
+      if (
+        parsed &&
+        typeof parsed.method === "string" &&
+        parsed.method.startsWith("egoAutomated.") &&
+        this.#handleEgoAutomated(parsed)
+      ) {
+        return undefined;
+      }
+    } catch {
+      // Not JSON or an unexpected shape: forward unchanged.
     }
     // Keep the space's tab model in sync with tab switches issued through
     // the raw CDP channel: the SDK's switchTab helper sends

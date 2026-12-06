@@ -9036,12 +9036,15 @@ function enableEgoAutomation(sessionId) {
     // pages: modern Chromium sets navigator.webdriver whenever a DevTools
     // client is attached, and the console.debug getter probe fires because
     // Runtime.enable stays on. Sites such as Google sign-in block on these.
+    // Full Chrome defines window.chrome (loadTimes/csi/app) but no runtime;
+    // headless-shell leaves it undefined: cover both so
+    // window.chrome.runtime always exists, like the original.
     void rawCdp("egoAutomated.enable", {}, sessionId).catch(() => {
         void rawCdp("Page.addScriptToEvaluateOnNewDocument", {
             source: "Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});" +
                 "try{Object.defineProperty(console,'debug',{value:console.debug,writable:true,configurable:false});" +
                 "Object.defineProperty(console,'clear',{value:console.clear,writable:true,configurable:false});}catch(e){}" +
-                "if(!window.chrome){window.chrome={runtime:{}};}",
+                "if(!window.chrome){window.chrome={runtime:{}};}else if(!window.chrome.runtime){window.chrome.runtime={};}",
             runImmediately: true,
         }, sessionId).catch(() => { });
     });
@@ -9481,7 +9484,25 @@ function handleMessage(message) {
         }
     }
     if (targetId && typeof data.method === "string") {
-        for (const listener of [...(pageEventSubscribers.get(targetId) || [])]) {
+        // A download started from a frame of the Page reports on that frame's
+        // session, not the Page's own session — including the PDF viewer, whose
+        // download button lives in the viewer's extension OOPIF iframe. The
+        // download belongs to the Page that owns the frame, so a waiter armed on
+        // the Page must see it: deliver download events to the root Page's
+        // subscribers as well as the frame's own. (Linux port patch: stock
+        // Chrome runs the viewer in an extension OOPIF; the same routing
+        // applies to any in-page frame download.)
+        const listeners = new Set(pageEventSubscribers.get(targetId) || []);
+        if (data.method === "Page.downloadWillBegin" ||
+            data.method === "Page.downloadProgress") {
+            const rootTargetId = pageRootTargetId(targetId);
+            if (rootTargetId !== targetId) {
+                for (const listener of pageEventSubscribers.get(rootTargetId) || []) {
+                    listeners.add(listener);
+                }
+            }
+        }
+        for (const listener of [...listeners]) {
             guardNativeCallback("page event subscriber", () => listener(data));
         }
     }
@@ -14354,6 +14375,121 @@ function beginNativeClipboardTransaction(input, platform = process.platform) {
     return Promise.reject(new Error("page.keyboard.paste requires macOS or Windows clipboard support; use page.keyboard.insertText() for plain text"));
 }
 /**
+ * Linux clipboard transaction through the page's Async Clipboard API.
+ * Headless Linux has no system clipboard service (no X/Wayland selection),
+ * so the transaction reads and writes `navigator.clipboard` in the focused
+ * page instead of the OS clipboard — the same content a real paste reads,
+ * and the only clipboard a headless browser can offer. The previous
+ * clipboard items are snapshotted (base64 per type) and written back by
+ * finish(); when nothing could be read, finish() reports "changed"
+ * instead of failing the paste, because the paste itself already succeeded.
+ */
+async function beginLinuxClipboardTransaction(input, cdp) {
+    const content = typeof input === "string" ? { text: input } : input;
+    const evaluate = async (expression) => {
+        const response = await cdp("Runtime.evaluate", {
+            expression,
+            awaitPromise: true,
+            returnByValue: true,
+        });
+        if (response?.exceptionDetails) {
+            throw new Error(`clipboard evaluation failed: ${response.exceptionDetails.text || "unknown error"}`);
+        }
+        return response?.result?.value;
+    };
+    const hasClipboard = await evaluate(`typeof navigator !== "undefined" && !!navigator.clipboard`);
+    if (!hasClipboard) {
+        throw new Error("page.keyboard.paste requires clipboard support in this page; use page.keyboard.insertText() for plain text");
+    }
+    // Snapshot the previous clipboard so finish() can restore it. Reading
+    // needs the clipboard-read permission; headless pages usually lack it,
+    // in which case restore is best-effort and finish() reports "changed".
+    let saved = null;
+    try {
+        const snapshot = await evaluate(`(() => {
+      const toB64 = async (blob) => {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let s = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        return btoa(s);
+      };
+      return (async () => {
+        const items = await navigator.clipboard.read();
+        const out = [];
+        for (const item of items) {
+          const entry = { types: {} };
+          for (const type of item.types) {
+            try {
+              entry.types[type] = await toB64(await item.getType(type));
+            } catch {
+              // One unreadable type must not block the snapshot.
+            }
+          }
+          out.push(entry);
+        }
+        return out;
+      })();
+    })()`);
+        if (Array.isArray(snapshot))
+            saved = snapshot;
+    }
+    catch {
+        saved = null;
+    }
+    const writeItems = async (items) => {
+        await evaluate(`((items) => {
+      const fromB64 = (b64) => {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      };
+      const built = items.map((entry) =>
+        new ClipboardItem(
+          Object.fromEntries(
+            Object.entries(entry.types).map(([type, b64]) => [
+              type,
+              new Blob([fromB64(b64)], { type }),
+            ]),
+          ),
+        ),
+      );
+      return navigator.clipboard.write(built);
+    })(${JSON.stringify(items)})`);
+    };
+    await writeItems([
+        {
+            types: {
+                "text/plain": Buffer.from(content.text, "utf8").toString("base64"),
+                ...(content.html === undefined
+                    ? {}
+                    : {
+                        "text/html": Buffer.from(content.html, "utf8").toString("base64"),
+                    }),
+            },
+        },
+    ]);
+    let finished = false;
+    return {
+        async finish() {
+            if (finished)
+                throw new Error("clipboard transaction already finished");
+            finished = true;
+            if (!saved || saved.length === 0)
+                return "changed";
+            try {
+                await writeItems(saved);
+                return "restored";
+            }
+            catch {
+                return "changed";
+            }
+        },
+    };
+}
+/**
  * Keep the original NSPasteboard items inside a short-lived JXA process. The
  * data never crosses stdout or enters the Node heap, and every readable format
  * is restored unless another process changes the clipboard first.
@@ -16791,7 +16927,18 @@ class PageKeyboardController {
     }
     async paste(content) {
         assertClipboardContent(content);
-        return this.#runObserved((sessionId) => this.#services.withTemporaryClipboardText(content, () => this.pressInSession(sessionId, "ControlOrMeta+V")));
+        return this.#runObserved((sessionId) => this.#services.withTemporaryClipboardText(content, () => this.pressInSession(sessionId, "ControlOrMeta+V"), 
+        // Linux port patch: headless Linux has no system clipboard service
+        // (no X/Wayland selection), so the native darwin/win32 host
+        // binaries do not exist. Use the page's Async Clipboard API
+        // instead (beginLinuxClipboardTransaction in clipboard.ts); the
+        // transaction is still serialized and restored by
+        // withTemporaryClipboardText, exactly like the native ones.
+        this.#services.platform === "linux"
+            ? {
+                beginTransaction: (input) => beginLinuxClipboardTransaction(input, (method, params) => this.#services.cdp(method, params, sessionId)),
+            }
+            : undefined));
     }
     async insertText(text) {
         assertText(text, "page.keyboard.insertText");
@@ -20548,12 +20695,22 @@ class Page {
     async url() {
         return this.#evaluate("location.href", false);
     }
-    async waitForURL(expected, options = {}) {
+    waitForURL(expected, options = {}) {
         validatePublicApiOptions("Page.waitForURL", options);
-        const page = await this.#resolve();
-        return this.#sharedPage(page, ({ sessionId }) => waitForURLInPage(this.#services, sessionId, expected, options, {
-            interrupt: (lastUrl, matches) => matchingPopupWaitError(this.spaceId, this.label, lastUrl, matches),
-        }));
+        // Not async: the caller usually arms the wait before acting
+        // (`const pending = page.waitForURL(...); await click(); await pending`),
+        // and if the action fails first the wait's timeout rejection must not
+        // crash the process as an unhandled rejection. Awaiting the wait still
+        // delivers the timeout error; the silent catch only covers the
+        // never-awaited case.
+        const pending = (async () => {
+            const page = await this.#resolve();
+            return this.#sharedPage(page, ({ sessionId }) => waitForURLInPage(this.#services, sessionId, expected, options, {
+                interrupt: (lastUrl, matches) => matchingPopupWaitError(this.spaceId, this.label, lastUrl, matches),
+            }));
+        })();
+        pending.catch(() => { });
+        return pending;
     }
     /** Wait for the next popup or download started by this Page. */
     waitForEvent(event, options = {}) {
@@ -20566,7 +20723,7 @@ class Page {
             return this.#waitForDownload(timeoutMs);
         // Subscribe synchronously so the common `const pending = waitForEvent();
         // await click()` pattern cannot miss a popup created by the click.
-        return new Promise((resolve, reject) => {
+        const pending = new Promise((resolve, reject) => {
             let settled = false;
             let timer;
             const finish = (operation) => {
@@ -20600,6 +20757,10 @@ class Page {
                 void this.#resolve().catch((error) => finish(() => reject(error)));
             }
         });
+        // See waitForURL above: an armed wait whose timeout fires while the
+        // caller's action fails first must not crash the process.
+        pending.catch(() => { });
+        return pending;
     }
     #waitForDownload(timeoutMs) {
         if (this.#pendingDownload || this.#activeDownload) {
@@ -20624,7 +20785,7 @@ class Page {
             })(),
         };
         this.#pendingDownload = pending;
-        return (async () => {
+        const waited = (async () => {
             let armed;
             try {
                 armed = await pending.arm;
@@ -20649,6 +20810,10 @@ class Page {
                 }
             }
         })();
+        // See waitForURL above: an armed download wait that times out while the
+        // caller's action fails first must not crash the process.
+        waited.catch(() => { });
+        return waited;
     }
     /** Wait without activating this Page or occupying the native operation gate. */
     async waitForTimeout(timeout) {
