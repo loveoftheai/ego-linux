@@ -74,16 +74,52 @@ const PDF_VIEWER_URL_PREFIX =
  */
 const PDF_VIEWER_PATCH_SOURCE = `(() => {
   if (window.__egoPdfDownloadPatched) return 'already';
-  var fs = window.chrome && chrome.fileSystem;
-  if (!fs || typeof fs.chooseEntry !== 'function') return 'no-chooseEntry';
-  fs.chooseEntry = function (options, callback) {
+  var posted = false;
+  var postUrl = function () {
+    if (posted) return;
     try {
       var el = document.querySelector('#viewer');
       var url = (el && el.originalUrl) || '';
       if (url) window.parent.postMessage({ __egoPdfDownload: url }, new URL(url).origin);
       window.__egoPdfDownloadPosted = url;
+      posted = true;
     } catch (e) { window.__egoPdfDownloadError = String(e); }
   };
+  var fs = window.chrome && chrome.fileSystem;
+  var have = false;
+  if (fs && typeof fs.chooseEntry === 'function') {
+    fs.chooseEntry = function (options, callback) {
+      postUrl();
+    };
+    have = true;
+  }
+  // Chrome 153's viewer sets pdfUseShowSaveFilePicker_ = true (loadTimeData)
+  // and saves via window.showSaveFilePicker instead of chrome.fileSystem.
+  // Chrome 155 sets it false and uses chooseEntry. Patch both so the
+  // download fires on either version: the fake handle swallows the
+  // viewer's write/close calls while the real download happens in the
+  // parent tab via the postMessage above.
+  if (typeof window.showSaveFilePicker === 'function') {
+    window.showSaveFilePicker = async function (options) {
+      postUrl();
+      var name = (options && options.suggestedName) || 'document.pdf';
+      var writable = {
+        write: async function () {},
+        seek: async function () {},
+        truncate: async function () {},
+        close: async function () {},
+        abort: async function () {}
+      };
+      return {
+        kind: 'file',
+        name: name,
+        createWritable: async function () { return writable; },
+        getFile: async function () { return new File([], name, { type: 'application/pdf' }); }
+      };
+    };
+    have = true;
+  }
+  if (!have) return 'no-chooseEntry';
   window.__egoPdfDownloadPatched = true;
   return 'patched';
 })()`;

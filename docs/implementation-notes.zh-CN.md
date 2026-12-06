@@ -977,3 +977,46 @@ Justin 要求全都要解决，不接受平台限制收尾。本轮在 binding �
   fetch 被沙盒代理拦截；与 linux.18 相同）。
 - VERSION → `0.6.0.16-linux.19`；README 版本映射行 + Known gaps 的
   PDF 条目改写为已修复；上游 clone 仍在 e24865d 且干净。
+
+## 2026-12-06（PDF shim 覆盖两种保存路径）：linux.20——官方 e2e 保持 92/92
+
+### 背景：Spark ARM 实测暴露的 Chrome 版本差异
+
+- Spark（aarch64）上跑 linux.19 全套：官方 e2e 92/92、npm test 726/726，
+  唯一曾失败的是 PDF viewer download。根因不是 ARM，是 Chrome 版本差异：
+  Chrome 153 的 viewer 用 `window.showSaveFilePicker` 保存
+  （`pdfUseShowSaveFilePicker_ = true`），Chrome 155 用
+  `chrome.fileSystem.chooseEntry`（该 flag 为 false）；linux.19 的 shim
+  只打了 chooseEntry 的补丁，153 上 viewer 走 showSaveFilePicker，补丁
+  够不着，下载依旧静默失败。
+- 修复 diff（58 行，只改 `PDF_VIEWER_PATCH_SOURCE`）：
+  `~/workspace/goals/ego-lite-linux/hidden_files/2026-12-06-spark-arm-pdf-fix.diff`；
+  打好补丁的完整文件：
+  `~/workspace/goals/ego-lite-linux/hidden_files/2026-12-06-spark-arm-ego-bindings-patched.js`。
+
+### 改动（只改 port 树 `src/ego-bindings.js`，不动官方用例/断言）
+
+- `postUrl()` 抽出并加 `posted` 守卫（两种保存路径只发一次 URL）。
+- 保留 chooseEntry 改写（155 路径）；新增 `window.showSaveFilePicker`
+  改写（153 路径）：先 `postUrl()`，再返回一个假 file handle——
+  `createWritable()` 给出吞掉 write/seek/truncate/close/abort 的
+  writable，`getFile()` 返回空 File——viewer 的写入/关闭调用被假 handle
+  吃掉，真正的下载在父 tab 经 postMessage + `<a download>` 点击进行。
+- 无任一保存 API 时仍返回 `'no-chooseEntry'`（行为与 linux.19 一致）。
+
+### 验证（本机 staging-2026-12-06-linux20，全 headless，Chrome 155）
+
+- e2e-3r：PASS（`hidden_files/2026-12-06-linux20-e2e-3r.log`）。
+- PDF 单例：PASS，3.2 秒、13 assertions
+  （`hidden_files/2026-12-06-linux20-pdf-single.log`）。
+- 官方 e2e 全量：**92/92（100%），1478 assertions，约 258 秒，EXIT:0**
+  （`hidden_files/2026-12-06-linux20-e2e-full.log`；PDF 一例 2.2 秒、
+  13 assertions）。无回归。
+- npm test：726 例、725 通过，唯一失败仍是已知沙盒 DNS 拦截
+  （`src/real-browser-fixture.test.mjs`，与 linux.18/linux.19 相同；
+  `hidden_files/2026-12-06-linux20-npm-test.log`）。
+- Chrome 153 的验证只在 Spark ARM 上做过（单例 + 全套 92/92，日志
+  `hidden_files/2026-12-06-spark-arm-e2e-patched.log`）；本机无 153
+  可用，155 单例与全量已验证，无回归。
+- VERSION → `0.6.0.16-linux.20`；README 版本映射行 + PDF shim 条目更新；
+  上游 clone 仍在 e24865d 且干净。

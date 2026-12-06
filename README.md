@@ -48,6 +48,7 @@ Verified against the upstream interface (October 2026, see `docs/implementation-
 | `0.6.0.16-linux.16` (`VERSION`) | linux.15 + upstream beta tag `v2.3.0-beta.1` `31ad301` (2026-12-01, Merge PR #836 of `release/v2.3.0`; direct successor of the linux.15 base `9dc590c`, +3 commits; also `origin/dev` HEAD, `origin/main` still `56589ea8` 2026-11-26); SDK changes — round status suggests reusing a Page once the task has five open (`createdInTask` plumbing in `page-model.ts`, `reuseHint` in `round-status.ts`, +2 tests), SKILL.md "Using several Pages" rewritten (reuse a finished Page with `goto()`, keep at most five open); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
 | `0.6.0.16-linux.17` (`VERSION`) | linux.16 + upstream `origin/dev` head `f35c165` (2026-12-04, Merge PR #873; direct successor of the linux.16 base `31ad301`, +14 commits; latest beta tag still `v2.3.0-beta.1` `31ad301`; `origin/main` head `1d6c2e6` 2026-12-04 is date-newer but on the v2.2.1 line — its SDK tree predates the v2.3.0 refactors already in the port, so it is not a forward target); SDK changes — site-learning runtime removed (`src/learning/*` deleted, `siteSkills`/`learnContext`/`runSiteTool` helpers gone, bundled site learnings removed from the entry Skill and the build, `validate:site-skills` script dropped), e2e page-wheel target kept off the nested scroller (PR #862), `npm ci`/`npm run e2e` made to run on Windows (PR #863), e2e runner now invokes `node scripts/build.mjs` directly, `prepare` now installs git hooks via `install-git-hooks.mjs`, plugins npm version bumped to 1.0.1 (not consumed by the port); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` || `0.6.0.16-linux.18` (`VERSION`) | linux.17 + 1:1 fix round (2026-12-06, no upstream change; same dev head `f35c165`): popup adoption via openerId in the binding layer, dialog/alertdialog refs, cross-origin iframe subtree frameId resolution (CITRO-5220), egoAutomated ping/enable/disable emulation, full Chrome for Testing 155.0.8059.84 as the default browser (desktop UA, real favicon requests, `--window-size=800,743` for a true 800x600 viewport), Linux paste via the page Async Clipboard API, PDF download event routing to the page root, waitForURL/waitForEvent unhandled-rejection guard, launcher `--help` no longer executes commands, README `gotoUrl` correction; official e2e 82/92 → 91/92 (only the headless PDF viewer download remains, see Known gaps); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
 | `0.6.0.16-linux.19` (`VERSION`) | linux.18 + PDF viewer download fix (2026-12-06, no upstream change; same dev head `f35c165`): the binding layer now shims the built-in PDF viewer's Save path so a viewer download produces a genuine download-manager download — the viewer's `chrome.fileSystem.chooseEntry` is redirected to post the PDF URL to the parent tab, and the parent tab turns it into a same-origin `<a download>` click (real URL, real filename, real bytes/hash in the download event). Install is navigation-proof (`Page.addScriptToEvaluateOnNewDocument` + immediate evaluate, debounced on target creation/info-change, scoped to the viewer and its parent tab only so other pages' session tracking is untouched) and never resurrects a closed browser connection; official e2e 91/92 → **92/92** (1478 assertions); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
+| `0.6.0.16-linux.20` (`VERSION`) | linux.19 + PDF viewer download shim covers both Save paths (2026-12-06, no upstream change; same dev head `f35c165`): the viewer saves via `window.showSaveFilePicker` on Chrome 153 (`pdfUseShowSaveFilePicker_` true) and via `chrome.fileSystem.chooseEntry` on Chrome 155 (false) — linux.19 only shimmed `chooseEntry`, so the case failed on 153 (verified on Spark ARM: 92/92 there only after the second path was added). The shim now patches both in `PDF_VIEWER_PATCH_SOURCE` (the `showSaveFilePicker` fake returns a writable handle that swallows the viewer's write/close calls while the real download happens in the parent tab); official e2e stays **92/92** on Chrome 155 locally and is 92/92 on Spark ARM (Chrome 153, npm test 726/726); SDK package version still `0.1.0`); Linux port patches re-applied at source level, see `docs/implementation-notes.zh-CN.md` |
 | `-linux.N` suffix | Linux-port revision, bumped on every port-side change |
 
 This repository tracks upstream `citrolabs/ego-lite` and is updated when upstream changes.
@@ -140,15 +141,16 @@ hand-edit it — port changes belong in `src/` and `ego-browser`.
   `https://storage.googleapis.com/chrome-for-testing-public/155.0.8059.84/linux64/chrome-linux64.zip`).
   It requests declared favicons, renders the built-in PDF viewer, and presents
   a standard desktop Chrome user agent; plain headless-shell remains the fallback.
-- Chromium PDF viewer download works through a binding-layer shim (linux.19):
-  stock Chromium's viewer saves via `chrome.fileSystem.chooseEntry`, which
-  headless Chrome auto-cancels (`"User cancelled"`), so no download is ever
-  started. The binding redirects that call to post the PDF URL to the parent
-  tab, which turns it into a same-origin `<a download>` click — a genuine
-  download-manager download with the real URL, filename, bytes and hash, so
-  the official e2e case `Page Chromium PDF viewer download` passes headless
-  (92/92). The shim touches only the viewer and its parent tab. See
-  `docs/implementation-notes.zh-CN.md` (linux.19).
+- Chromium PDF viewer download works through a binding-layer shim (linux.19,
+  extended in linux.20 to both Save paths): stock Chromium's viewer saves via
+  `chrome.fileSystem.chooseEntry` (Chrome 155) or `window.showSaveFilePicker`
+  (Chrome 153), both of which headless Chrome auto-cancels, so no download is
+  ever started. The binding redirects either call to post the PDF URL to the
+  parent tab, which turns it into a same-origin `<a download>` click — a
+  genuine download-manager download with the real URL, filename, bytes and
+  hash, so the official e2e case `Page Chromium PDF viewer download` passes
+  headless (92/92). The shim touches only the viewer and its parent tab. See
+  `docs/implementation-notes.zh-CN.md` (linux.19, linux.20).
 
 ## Sync policy
 
