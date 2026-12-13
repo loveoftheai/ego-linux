@@ -70,6 +70,109 @@ function beginNativeClipboardTransaction(input, platform = process.platform) {
     )
   );
 }
+async function beginLinuxClipboardTransaction(input, cdp) {
+  const content = typeof input === "string" ? { text: input } : input;
+  const evaluate = async (expression) => {
+    const response = await cdp("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    if (response?.exceptionDetails) {
+      throw new Error(
+        `clipboard evaluation failed: ${response.exceptionDetails.text || "unknown error"}`
+      );
+    }
+    return response?.result?.value;
+  };
+  const hasClipboard = await evaluate(
+    `typeof navigator !== "undefined" && !!navigator.clipboard`
+  );
+  if (!hasClipboard) {
+    throw new Error(
+      "page.keyboard.paste requires clipboard support in this page; use page.keyboard.insertText() for plain text"
+    );
+  }
+  let saved = null;
+  try {
+    const snapshot = await evaluate(`(() => {
+      const toB64 = async (blob) => {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let s = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        return btoa(s);
+      };
+      return (async () => {
+        const items = await navigator.clipboard.read();
+        const out = [];
+        for (const item of items) {
+          const entry = { types: {} };
+          for (const type of item.types) {
+            try {
+              entry.types[type] = await toB64(await item.getType(type));
+            } catch {
+              // One unreadable type must not block the snapshot.
+            }
+          }
+          out.push(entry);
+        }
+        return out;
+      })();
+    })()`);
+    if (Array.isArray(snapshot)) saved = snapshot;
+  } catch {
+    saved = null;
+  }
+  const writeItems = async (items) => {
+    await evaluate(`((items) => {
+      const fromB64 = (b64) => {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      };
+      const built = items.map((entry) =>
+        new ClipboardItem(
+          Object.fromEntries(
+            Object.entries(entry.types).map(([type, b64]) => [
+              type,
+              new Blob([fromB64(b64)], { type }),
+            ]),
+          ),
+        ),
+      );
+      return navigator.clipboard.write(built);
+    })(${JSON.stringify(items)})`);
+  };
+  await writeItems([
+    {
+      types: {
+        "text/plain": Buffer.from(content.text, "utf8").toString("base64"),
+        ...content.html === void 0 ? {} : {
+          "text/html": Buffer.from(content.html, "utf8").toString(
+            "base64"
+          )
+        }
+      }
+    }
+  ]);
+  let finished = false;
+  return {
+    async finish() {
+      if (finished) throw new Error("clipboard transaction already finished");
+      finished = true;
+      if (!saved || saved.length === 0) return "changed";
+      try {
+        await writeItems(saved);
+        return "restored";
+      } catch {
+        return "changed";
+      }
+    }
+  };
+}
 function beginDarwinClipboardTransaction(input) {
   const child = spawn(
     "/usr/bin/osascript",
@@ -539,6 +642,7 @@ const __testing = {
 export {
   ClipboardRestoreError,
   __testing,
+  beginLinuxClipboardTransaction,
   withTemporaryClipboardContent,
   withTemporaryClipboardText
 };

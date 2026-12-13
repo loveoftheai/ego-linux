@@ -1,3 +1,6 @@
+import {
+  beginLinuxClipboardTransaction
+} from "../clipboard.js";
 const KEYPAD_LOCATION = 3;
 const MODIFIER_NAMES = ["Alt", "Control", "Meta", "Shift"];
 const MODIFIER_ALIASES = /* @__PURE__ */ new Map([
@@ -68,7 +71,19 @@ class PageKeyboardController {
     return this.#runObserved(
       (sessionId) => this.#services.withTemporaryClipboardText(
         content,
-        () => this.pressInSession(sessionId, "ControlOrMeta+V")
+        () => this.pressInSession(sessionId, "ControlOrMeta+V"),
+        // Linux port patch: headless Linux has no system clipboard service
+        // (no X/Wayland selection), so the native darwin/win32 host
+        // binaries do not exist. Use the page's Async Clipboard API
+        // instead (beginLinuxClipboardTransaction in clipboard.ts); the
+        // transaction is still serialized and restored by
+        // withTemporaryClipboardText, exactly like the native ones.
+        this.#services.platform === "linux" ? {
+          beginTransaction: (input) => beginLinuxClipboardTransaction(
+            input,
+            (method, params) => this.#services.cdp(method, params, sessionId)
+          )
+        } : void 0
       )
     );
   }

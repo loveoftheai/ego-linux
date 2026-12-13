@@ -14,6 +14,7 @@ const SESSION_TTL_MS = 2e3;
 const MAX_BUFFERED_EVENTS = 1e4;
 const SESSION_LOST = /Session (?:with given id )?not found|Target closed|No session/i;
 const FRAME_LIFECYCLE_LOST = /Frame with the given frameId is not found|No frame with given id found|No target with given id/i;
+const EXECUTION_CONTEXT_LOST = /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated/i;
 const BROWSER_LEVEL = (method) => method.startsWith("Target.") || method.startsWith("Browser.");
 const OOPIF_AUTO_ATTACH_PARAMS = {
   autoAttach: true,
@@ -83,6 +84,9 @@ function isSessionLostError(error) {
 function isFrameLifecycleError(error) {
   return error instanceof Error && FRAME_LIFECYCLE_LOST.test(error.message);
 }
+function isExecutionContextLostError(error) {
+  return error instanceof Error && EXECUTION_CONTEXT_LOST.test(error.message);
+}
 function isRetryableFrameLifecycleError(error) {
   return isSessionLostError(error) || isFrameLifecycleError(error);
 }
@@ -96,7 +100,7 @@ class PageDialogOpenedError extends Error {
     const text = typeof dialog.message === "string" && dialog.message ? ` (${JSON.stringify(dialog.message)})` : "";
     const situation = alreadyOpen ? `${method} cannot run while a ${kind}${text} is open` : `a ${kind}${text} opened while ${method} was running`;
     super(
-      `${situation}; handle it with page.acceptDialog() or page.dismissDialog() before continuing`
+      `${situation}; call page.acceptDialog() or page.dismissDialog() first before other page commands`
     );
     this.name = "PageDialogOpenedError";
     this.method = method;
@@ -871,7 +875,7 @@ function enableEgoAutomation(sessionId) {
     void rawCdp(
       "Page.addScriptToEvaluateOnNewDocument",
       {
-        source: "Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});try{Object.defineProperty(console,'debug',{value:console.debug,writable:true,configurable:false});Object.defineProperty(console,'clear',{value:console.clear,writable:true,configurable:false});}catch(e){}if(!window.chrome){window.chrome={runtime:{}};}",
+        source: "Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});try{Object.defineProperty(console,'debug',{value:console.debug,writable:true,configurable:false});Object.defineProperty(console,'clear',{value:console.clear,writable:true,configurable:false});}catch(e){}if(!window.chrome){window.chrome={runtime:{}};}else if(!window.chrome.runtime){window.chrome.runtime={};}",
         runImmediately: true
       },
       sessionId
@@ -1250,7 +1254,16 @@ function handleMessage(message) {
     }
   }
   if (targetId && typeof data.method === "string") {
-    for (const listener of [...pageEventSubscribers.get(targetId) || []]) {
+    const listeners = new Set(pageEventSubscribers.get(targetId) || []);
+    if (data.method === "Page.downloadWillBegin" || data.method === "Page.downloadProgress") {
+      const rootTargetId = pageRootTargetId(targetId);
+      if (rootTargetId !== targetId) {
+        for (const listener of pageEventSubscribers.get(rootTargetId) || []) {
+          listeners.add(listener);
+        }
+      }
+    }
+    for (const listener of [...listeners]) {
       guardNativeCallback("page event subscriber", () => listener(data));
     }
   }
@@ -1315,6 +1328,7 @@ export {
   invalidateSession,
   isBrowserRuntime,
   isCdpRequestTimeoutError,
+  isExecutionContextLostError,
   isFrameLifecycleError,
   isNetworkDomainEnabled,
   isPageDialogOpenedError,

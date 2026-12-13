@@ -111,25 +111,26 @@ async function newTaskSpace(name, profileId) {
   return (await createTaskSpaceResolution(name, profileId)).descriptor;
 }
 async function createTaskSpaceResolution(name, profileId, options = {}) {
+  const op = options.op ?? "newTaskSpace";
   const ego = globalThis.ego;
   if (!ego || typeof ego.createTaskSpace !== "function") {
-    throw new Error("newTaskSpace requires ego.createTaskSpace");
+    throw new Error(`${op} requires ego.createTaskSpace`);
   }
   const created = normalizeTaskSpace(
     await invokeEgo(
-      "newTaskSpace",
+      op,
       () => profileId === void 0 ? ego.createTaskSpace(name) : ego.createTaskSpace(name, profileId)
     )
   );
   if (!created) {
-    throw new Error("newTaskSpace returned an invalid task space");
+    throw new Error(`${op} returned an invalid task space`);
   }
-  taskSpaceNumericId(created, "newTaskSpace");
+  taskSpaceNumericId(created, op);
   const createdByAgent = {
     ...created,
     ownership: created.ownership || "agent"
   };
-  const descriptor = options.select === false ? createdByAgent : await selectTaskSpace(ego, createdByAgent, "newTaskSpace");
+  const descriptor = options.select === false ? createdByAgent : await selectTaskSpace(ego, createdByAgent, op);
   return {
     descriptor,
     created: true
@@ -188,6 +189,88 @@ async function resolveTaskSpace(nameOrId, options = {}) {
     `useOrCreateTaskSpace cannot use task space ${JSON.stringify(nameOrId)} with ownership ${JSON.stringify(existing.ownership)}`
   );
 }
+async function createTaskSpace(name, options = {}) {
+  assertTaskSpaceName("createTaskSpace", name);
+  validatePublicApiOptions("createTaskSpace", options);
+  const spaces = await listTaskSpaces();
+  const existing = spaces.find((space) => space.name === name);
+  if (existing) {
+    if (existing.ownership === "user") {
+      throw buildEgoError(
+        {
+          error: [
+            `A task space named ${JSON.stringify(name)} already exists and belongs to the user.`,
+            `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(name)}).`,
+            "Otherwise use a different task space name."
+          ].join("\n"),
+          error_code: "EGO_TASK_SPACE_NAME_IN_USE"
+        },
+        "createTaskSpace"
+      );
+    }
+    if (existing.ownership === "agentDelegatedToUser") {
+      throw buildEgoError(
+        {
+          error: [
+            `A task space named ${JSON.stringify(name)} already exists and is currently under the user's control.`,
+            `Do not take it over on your own. Ask the user before calling takeOverTaskSpace(${JSON.stringify(name)}), or choose a different task space name.`
+          ].join("\n"),
+          error_code: "EGO_TASK_SPACE_NAME_IN_USE"
+        },
+        "createTaskSpace"
+      );
+    }
+    throw buildEgoError(
+      {
+        error: `A task space named ${JSON.stringify(name)} already exists. Call useTaskSpace(${JSON.stringify(name)}) to continue in it, or choose a different task space name.`,
+        error_code: "EGO_TASK_SPACE_NAME_IN_USE"
+      },
+      "createTaskSpace"
+    );
+  }
+  return initializeResolvedTaskSpace(
+    await createTaskSpaceResolution(name, options.profileId, {
+      select: false,
+      op: "createTaskSpace"
+    })
+  );
+}
+async function useTaskSpace(nameOrId, extra) {
+  assertTaskSpaceLocator("useTaskSpace", nameOrId);
+  if (extra !== void 0) {
+    throw new TypeError(
+      "useTaskSpace takes only nameOrId; options such as profileId belong on createTaskSpace(name, { profileId })"
+    );
+  }
+  const spaces = await listTaskSpaces();
+  const existing = findMatchingTaskSpace(spaces, nameOrId);
+  if (!existing) {
+    const openNames = spaces.filter((space) => isAgentOwned(space.ownership) && space.name).map((space) => JSON.stringify(space.name));
+    const available = openNames.length > 0 ? ` Open Agent task spaces: ${openNames.join(", ")}.` : "";
+    throw buildEgoError(
+      {
+        error: `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name)). If this space existed earlier in the task, do not recreate it on your own \u2014 stop and ask the user how to proceed.`,
+        error_code: "EGO_TASK_SPACE_NOT_FOUND"
+      },
+      "useTaskSpace"
+    );
+  }
+  if (isAgentOwned(existing.ownership)) {
+    return initializeResolvedTaskSpace({
+      descriptor: existing,
+      created: false
+    });
+  }
+  if (existing.ownership === "user") {
+    throw buildEgoError(
+      { error_code: "EGO_TASK_SPACE_INACTIVE" },
+      "useTaskSpace"
+    );
+  }
+  throw new Error(
+    `useTaskSpace cannot use task space ${describeLocator(nameOrId)} with ownership ${JSON.stringify(existing.ownership)}`
+  );
+}
 async function taskSpace(nameOrId, options = {}) {
   assertTaskSpaceLocator("taskSpace", nameOrId);
   validatePublicApiOptions("taskSpace", options);
@@ -230,7 +313,12 @@ async function initializeResolvedTaskSpace(resolution) {
 async function claimTaskSpace(nameOrId) {
   const space = await findTaskSpace(nameOrId, "claimTaskSpace");
   const claimed = await claimResolvedTaskSpace(space, "claimTaskSpace");
-  const task = createTaskSpaceHandle({ ...claimed, ownership: "agent" });
+  const task = createTaskSpaceHandle({
+    // The native claim response omits who created the space; the listing has it.
+    createdBy: space.createdBy,
+    ...claimed,
+    ownership: "agent"
+  });
   await captureTaskSpaceUserBoundary(task);
   await initializeTaskSpaceHandle(task);
   return task;
@@ -452,6 +540,8 @@ function helperContext(extra = {}, {
     listTaskSpaces,
     switchTaskSpace,
     newTaskSpace,
+    createTaskSpace,
+    useTaskSpace,
     taskSpace,
     useOrCreateTaskSpace,
     claimTaskSpace,
@@ -502,6 +592,7 @@ export {
   click,
   closeTab,
   completeTaskSpace,
+  createTaskSpace,
   currentTab,
   dispatchKey,
   doubleClick,
@@ -539,6 +630,7 @@ export {
   typeText,
   uploadFile,
   useOrCreateTaskSpace,
+  useTaskSpace,
   wait,
   waitForAgentControl,
   waitForElement,

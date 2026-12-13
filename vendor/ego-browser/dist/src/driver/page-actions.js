@@ -1086,16 +1086,22 @@ async function resolveElementPoint(services, sessionId, objectId, options = {}) 
   const expression = `async function(${position ? "position" : ""}) {
     ${helpers}
     if (!this.isConnected) return { error: "element is not connected" };
+    const view = this.ownerDocument?.defaultView;
     let rect = this.getBoundingClientRect();
     let point = ${pointExpression};
     if (rect.width <= 0 || rect.height <= 0 || !point) {
-      return { error: "element is not visible" };
+      return {
+        error: "element is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     if (${requireEnabled ? "true" : "false"} && isActionTargetDisabled(this)) {
       return { error: "element is disabled" };
     }
     const scroll = scrollRequestForPoint(this, point);
-    if (scroll) return { scroll };
+    if (scroll) {
+      return { scroll, layout: elementLayoutDiagnostics(rect, view) };
+    }
     ${strictStabilityExpression}
     point = ${pointExpression};
     if (${hitTest ? "true" : "false"}) {
@@ -1160,6 +1166,14 @@ async function resolveElementPoint(services, sessionId, objectId, options = {}) 
   );
   return { ...pagePoint, local: point };
 }
+function formatLayoutDiagnostics(layout) {
+  const rect = layout?.rect;
+  const viewport = layout?.viewport;
+  if (!rect || !viewport || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !Number.isFinite(rect.width) || !Number.isFinite(rect.height) || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height)) {
+    return "";
+  }
+  return ` (rect ${rect.width}x${rect.height} at ${rect.x},${rect.y}; viewport ${viewport.width}x${viewport.height})`;
+}
 function wheelMotionServices(services, sessionId) {
   let slowEvent = false;
   return {
@@ -1181,8 +1195,9 @@ function sameWheelRequest(a, b) {
   return Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1 && Math.abs(a.deltaX - b.deltaX) < 1 && Math.abs(a.deltaY - b.deltaY) < 1;
 }
 async function bringIntoView(services, sessionId, objectId, input) {
+  let lastLayout;
   const notVisible = () => new ElementResolutionError(
-    `${input.actionName} failed: ${input.subject} is not visible in the viewport`,
+    `${input.actionName} failed: ${input.subject} is not visible in the viewport${formatLayoutDiagnostics(lastLayout)}`,
     "transient"
   );
   let previous;
@@ -1199,9 +1214,11 @@ async function bringIntoView(services, sessionId, objectId, input) {
   };
   for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
     const result = await input.evaluate();
+    if (result?.layout) lastLayout = result.layout;
     if (typeof result?.error === "string") {
+      const layoutSuffix = result.error === `${input.subject} is not visible` ? formatLayoutDiagnostics(result.layout) : "";
       throw new ElementResolutionError(
-        `${input.actionName} failed: ${result.error}`,
+        `${input.actionName} failed: ${result.error}${layoutSuffix}`,
         "transient"
       );
     }
@@ -1262,13 +1279,25 @@ async function ensureFrameOwnerInView(services, pageSessionId, frameId, actionNa
   const source = `function() {
     ${SCROLL_TARGET_HELPERS}
     if (!this.isConnected) return { error: "iframe is not connected" };
+    const view = this.ownerDocument?.defaultView;
     const rect = this.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
-      return { error: "iframe is not visible" };
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     const point = actionPointForElement(this);
-    if (!point) return { error: "iframe is not visible" };
-    return { scroll: scrollRequestForPoint(this, point) };
+    if (!point) {
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
+    }
+    return {
+      scroll: scrollRequestForPoint(this, point),
+      layout: elementLayoutDiagnostics(rect, view),
+    };
   }`;
   try {
     await bringIntoView(services, ownerSessionId, objectId, {

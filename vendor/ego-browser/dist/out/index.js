@@ -285,7 +285,7 @@ function formatRoundStatus(notices) {
             const tags = pageTags(page, notice);
             return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
         });
-        return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}`;
+        return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}${keptHint(status)}`;
     });
     return {
         line: `[${parts.join("; ")}]\n`,
@@ -313,7 +313,21 @@ function reuseHint(status) {
     if (own.length < REUSE_HINT_PAGE_COUNT)
         return "";
     const labels = own.map((page) => page.label).join(", ");
-    return ` | you opened ${own.length} Pages (${labels}); to save memory, consider reusing one you no longer need with goto()`;
+    return ` | you opened ${own.length} Pages (${labels}); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()`;
+}
+/**
+ * After finish() kept Pages for the user, the user's "I'm done" often needs
+ * no other browser work, and the kept Pages then stay open for good. Say what
+ * to do at the moment they are kept.
+ */
+function keptHint(status) {
+    if (status.state !== "finished" || status.createdByUser)
+        return "";
+    const kept = (status.pages ?? []).filter((page) => page.openedBy === "agent");
+    if (kept.length === 0)
+        return "";
+    const labels = kept.map((page) => page.label).join(", ");
+    return ` | kept ${labels} for the user; when the user is done with ${kept.length === 1 ? "it" : "them"}, claim the space and call finish({ keep: [] })`;
 }
 function pageTags(page, notice) {
     const tags = [];
@@ -7061,9 +7075,23 @@ const PUBLIC_API_SCHEMA = [
         summary: "List Agent-owned and user-owned spaces available to reuse or claim.",
     },
     {
+        name: "createTaskSpace",
+        signature: "await createTaskSpace(name, { profileId? })",
+        summary: "Create a new Agent-owned task space starting with managed Page p1; fails with EGO_TASK_SPACE_NAME_IN_USE if a space with that name already exists.",
+        options: {
+            profileId: option("nonEmptyString", "Browser profile id returned by profiles()."),
+        },
+    },
+    {
+        name: "useTaskSpace",
+        signature: "await useTaskSpace(nameOrId)",
+        summary: "Return the TaskSpace handle for an existing Agent-owned task space. Never creates a new space; fails with EGO_TASK_SPACE_NOT_FOUND if the space does not exist.",
+    },
+    {
         name: "taskSpace",
         signature: "await taskSpace(nameOrId, { profileId? })",
-        summary: "Reuse or create an Agent-owned task space; a name held by a user-owned space fails with EGO_TASK_SPACE_NAME_IN_USE. A new space starts with managed Page p1, and profileId applies only when creating it.",
+        summary: "Deprecated: use createTaskSpace(name, { profileId? }) to create a new space and useTaskSpace(nameOrId) to continue in an existing one. Kept for backward compatibility.",
+        deprecated: true,
         options: {
             profileId: option("nonEmptyString", "Browser profile id returned by profiles(); new spaces only."),
         },
@@ -7190,10 +7218,10 @@ const PUBLIC_API_SCHEMA = [
     {
         name: "Page.snapshot",
         signature: "await page.snapshot({ scope?, root?, includeActionMarks?, includeStableLocator? })",
-        summary: "Return a semantic snapshot of the current viewport, full Page, or one snapshot-ref subtree with Page provenance.",
+        summary: "Return a semantic snapshot of the current viewport, full Page, or one subtree rooted at a snapshot ref or unique locator with Page provenance.",
         options: {
-            scope: option("string", "Snapshot scope; defaults to only_within_viewport, including visible iframe content returned by the browser. Use subtree with an iframe root ref to focus on that frame.", ["full_page", "only_within_viewport", "subtree"]),
-            root: option("nonEmptyString", "Valid Page snapshot ref such as @21; required only when scope is subtree. Partial snapshots preserve existing node identities."),
+            scope: option("string", "Snapshot scope; defaults to only_within_viewport, including visible iframe content returned by the browser. Use subtree with a root ref or unique locator to focus on one region or frame.", ["full_page", "only_within_viewport", "subtree"]),
+            root: option("nonEmptyString", "Snapshot ref (such as @21) or unique locator/selector (such as loc=role:dialog or loc=css:.results); required only when scope is subtree. Partial snapshots preserve existing node identities."),
             includeActionMarks: option("boolean", "Include action marks."),
             includeStableLocator: option("boolean", "Include stable locators."),
         },
@@ -7709,7 +7737,7 @@ let cache = null;
 function help(helpers, ...names) {
     const docs = getDocsMap();
     if (names.length === 0) {
-        return PUBLIC_API_SCHEMA.map(publicEntryToHelpDoc);
+        return PUBLIC_API_SCHEMA.filter((entry) => !entry.deprecated).map(publicEntryToHelpDoc);
     }
     if (names[0] === "legacy") {
         if (names.length === 1) {
@@ -8029,7 +8057,7 @@ class EgoBrowserSkillStaleError extends Error {
         super([
             `${STALE_SKILL_PREFIX} This script uses the old egoBrowser.${member} API.`,
             "Run `ego-browser skill` to read the current usage guide, then retry with the TaskSpace/Page API. Start with:",
-            "  const task = await taskSpace(nameOrId)",
+            "  const task = await createTaskSpace(name) // or useTaskSpace(nameOrId) to continue",
         ].join("\n"));
         this.name = "EgoBrowserSkillStaleError";
     }
@@ -8083,6 +8111,7 @@ const SESSION_TTL_MS = 2000;
 const MAX_BUFFERED_EVENTS = 10000;
 const SESSION_LOST = /Session (?:with given id )?not found|Target closed|No session/i;
 const FRAME_LIFECYCLE_LOST = /Frame with the given frameId is not found|No frame with given id found|No target with given id/i;
+const EXECUTION_CONTEXT_LOST = /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated/i;
 const BROWSER_LEVEL = (method) => method.startsWith("Target.") || method.startsWith("Browser.");
 const OOPIF_AUTO_ATTACH_PARAMS = {
     autoAttach: true,
@@ -8173,6 +8202,10 @@ function isSessionLostError(error) {
 function isFrameLifecycleError(error) {
     return error instanceof Error && FRAME_LIFECYCLE_LOST.test(error.message);
 }
+/** A document swap invalidated a frame's execution context mid-command. */
+function isExecutionContextLostError(error) {
+    return error instanceof Error && EXECUTION_CONTEXT_LOST.test(error.message);
+}
 /**
  * A frame or its session disappeared mid-operation. Callers that have not yet
  * dispatched input may rediscover frame sessions and retry.
@@ -8200,7 +8233,7 @@ class PageDialogOpenedError extends Error {
         const situation = alreadyOpen
             ? `${method} cannot run while a ${kind}${text} is open`
             : `a ${kind}${text} opened while ${method} was running`;
-        super(`${situation}; handle it with page.acceptDialog() or page.dismissDialog() before continuing`);
+        super(`${situation}; call page.acceptDialog() or page.dismissDialog() first before other page commands`);
         this.name = "PageDialogOpenedError";
         this.method = method;
         this.sessionId = sessionId;
@@ -10001,6 +10034,21 @@ const SCROLL_TARGET_FUNCTIONS = `
       deltaY: point.y - view.innerHeight / 2,
     };
   }
+  function elementLayoutDiagnostics(rect, view) {
+    if (!rect || !view) return null;
+    return {
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      viewport: {
+        width: Math.round(view.innerWidth || 0),
+        height: Math.round(view.innerHeight || 0),
+      },
+    };
+  }
 `;
 /** Browser-side scroll targeting shared by candidate selection and actions. */
 const SCROLL_TARGET_HELPERS = `
@@ -10176,17 +10224,46 @@ const HIT_TARGET_HELPERS = `
     }
     return hitElement;
   }
+  function isSameOrDescendant(node, ancestor) {
+    let current = node;
+    while (current && current !== ancestor) current = composedParent(current);
+    return current === ancestor;
+  }
+  function associatedLabelFor(element, stopBefore) {
+    let current = element;
+    while (current) {
+      if (String(current.tagName || "").toUpperCase() === "LABEL") {
+        return current;
+      }
+      if (current !== stopBefore && isInteractiveElement(current)) {
+        return null;
+      }
+      current = composedParent(current);
+    }
+    return null;
+  }
   function interceptingElementAtPoint(target, point) {
     const hitElement = hitElementAtPoint(target, point);
-    let current = hitElement;
-    while (current && current !== target) current = composedParent(current);
-    if (current === target) return null;
+    if (!hitElement) return document.documentElement;
+    if (isSameOrDescendant(hitElement, target)) return null;
 
-    current = target;
-    while (current && current !== hitElement) current = composedParent(current);
-    if (current === hitElement && isInteractiveElement(hitElement)) return null;
+    if (isSameOrDescendant(target, hitElement) && isInteractiveElement(hitElement)) {
+      return null;
+    }
 
-    return hitElement || document.documentElement;
+    // HTML labels activate their associated control (and clicking that control
+    // activates the same control), unless another interactive element sits on
+    // top inside the label.
+    const hitLabel = associatedLabelFor(hitElement, target);
+    if (hitLabel && hitLabel.control && isSameOrDescendant(target, hitLabel.control)) {
+      return null;
+    }
+    const targetLabel = associatedLabelFor(target, hitElement);
+    if (targetLabel && targetLabel.control && isSameOrDescendant(hitElement, targetLabel.control)) {
+      return null;
+    }
+
+    return hitElement;
   }
   function accessibleName(element) {
     const labelledBy = String(element?.getAttribute?.("aria-labelledby") || "")
@@ -10373,11 +10450,167 @@ async function resolveElementObjectId(cdp, sessionId, refMap, selectorOrRef, ifr
     }
     throw new ElementResolutionError(`Element not found: ${selectorOrRef}`, "transient");
 }
+async function resolveElementBackendNode(cdp, sessionId, selectorOrLocator, iframeSessions = new Map()) {
+    const locator = parseLocatorOrThrow(selectorOrLocator);
+    if (locator && isRoleBackedLocator(locator)) {
+        const match = await findRoleLocatorMatch(cdp, pageContexts(sessionId, iframeSessions), locator, { strictGlobal: true });
+        const frameId = match.ownerFrameId || match.frameId;
+        return {
+            backendNodeId: match.backendNodeId,
+            sessionId: match.sessionId,
+            ...(frameId ? { frameId } : {}),
+        };
+    }
+    let resolved;
+    if (locator) {
+        resolved = await resolveLocatorObjectId(cdp, sessionId, locator, iframeSessions, { strictGlobal: true });
+    }
+    else {
+        const contexts = await runtimePageContexts(cdp, sessionId, iframeSessions);
+        resolved = await resolveRawSelectorObjectId(cdp, contexts, parseRawSelector(selectorOrLocator), { strictGlobal: true });
+    }
+    try {
+        const described = await send(cdp, "DOM.describeNode", { objectId: resolved.objectId, depth: 0 }, resolved.sessionId);
+        const backendNodeId = (described?.result || described)?.node?.backendNodeId;
+        if (!Number.isInteger(backendNodeId)) {
+            throw new ElementResolutionError(`No backendNodeId for ${selectorOrLocator}`, "permanent");
+        }
+        return {
+            backendNodeId,
+            sessionId: resolved.sessionId,
+            ...(resolved.frameId ? { frameId: resolved.frameId } : {}),
+        };
+    }
+    finally {
+        await send(cdp, "Runtime.releaseObject", { objectId: resolved.objectId }, resolved.sessionId).catch(() => { });
+    }
+}
+const ELEMENT_VISIBILITY_CALL_FUNCTION = "function(){if(!this||!this.isConnected)return false;if(typeof this.checkVisibility==='function')return this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const s=getComputedStyle(this);const r=this.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'&&r.width>0&&r.height>0;}";
+/**
+ * Inspect how many nodes match a selector and whether at least one is visible,
+ * without enforcing strict single-match ambiguity. Used by waitForSelector.
+ */
+async function inspectSelectorState(cdp, sessionId, refMap, selectorOrRef, iframeSessions = new Map(), options = {}) {
+    const checkVisibility = Boolean(options.checkVisibility);
+    const refId = parseRef(selectorOrRef);
+    if (refId) {
+        const resolved = await resolveElementObjectId(cdp, sessionId, refMap, selectorOrRef, iframeSessions);
+        try {
+            if (!checkVisibility)
+                return { matched: 1, visible: 0 };
+            const response = await send(cdp, "Runtime.callFunctionOn", {
+                functionDeclaration: ELEMENT_VISIBILITY_CALL_FUNCTION,
+                objectId: resolved.objectId,
+                returnByValue: true,
+                awaitPromise: false,
+            }, resolved.sessionId);
+            return { matched: 1, visible: response?.result?.value === true ? 1 : 0 };
+        }
+        finally {
+            await send(cdp, "Runtime.releaseObject", { objectId: resolved.objectId }, resolved.sessionId).catch(() => { });
+        }
+    }
+    const locator = parseLocatorOrThrow(selectorOrRef);
+    if (locator && isRoleBackedLocator(locator)) {
+        const roleLocator = locator.kind === "nth" ? locator.locator : locator;
+        const { main, frames } = await collectRoleMatches(cdp, pageContexts(sessionId, iframeSessions), roleLocator.role, roleLocator.name, roleLocator.nameMode);
+        const allMatches = [...main, ...frames];
+        const selected = locator.kind === "nth"
+            ? (() => {
+                const match = selectNthMatch(allMatches, locator.index);
+                return match ? [match] : [];
+            })()
+            : allMatches;
+        if (selected.length === 0)
+            return { matched: 0, visible: 0 };
+        if (!checkVisibility)
+            return { matched: selected.length, visible: 0 };
+        for (const match of selected) {
+            if (await isRoleMatchVisible(cdp, match)) {
+                return { matched: selected.length, visible: 1 };
+            }
+        }
+        return { matched: selected.length, visible: 0 };
+    }
+    const elementsExpr = locator
+        ? buildLocatorElementsJs(locator)
+        : buildRawSelectorElementsJs(parseRawSelector(selectorOrRef));
+    const raw = locator ? locator.raw : selectorOrRef;
+    return inspectDomElementsState(cdp, sessionId, iframeSessions, elementsExpr, raw, checkVisibility);
+}
+async function inspectDomElementsState(cdp, sessionId, iframeSessions, elementsExpression, raw, checkVisibility) {
+    const contexts = await runtimePageContexts(cdp, sessionId, iframeSessions);
+    const expression = `(() => {
+    const __egoMatches = Array.from(${elementsExpression} || []).filter(Boolean);
+    if (__egoMatches.length === 0) return { matched: 0, visible: 0 };
+    if (!${JSON.stringify(checkVisibility)}) {
+      return { matched: __egoMatches.length, visible: 0 };
+    }
+    const __egoIsVisible = (element) => {
+      if (!element || !element.isConnected) return false;
+      if (typeof element.checkVisibility === "function") {
+        return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+      }
+      const s = getComputedStyle(element);
+      const r = element.getBoundingClientRect();
+      return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0" && r.width > 0 && r.height > 0;
+    };
+    return {
+      matched: __egoMatches.length,
+      visible: __egoMatches.some(__egoIsVisible) ? 1 : 0,
+    };
+  })()`;
+    let matched = 0;
+    let visible = 0;
+    for (const context of contexts) {
+        const result = await evaluateInContext(cdp, context, expression, true);
+        if (result.exceptionDetails) {
+            throw invalidSelectorError(raw, result);
+        }
+        const value = result.result?.value;
+        const contextMatched = Number(value?.matched || 0);
+        const contextVisible = Number(value?.visible || 0);
+        matched += contextMatched;
+        visible += contextVisible;
+        if (!checkVisibility && matched > 0)
+            return { matched, visible: 0 };
+        if (checkVisibility && visible > 0)
+            return { matched, visible };
+    }
+    return { matched, visible };
+}
+async function isRoleMatchVisible(cdp, match) {
+    let objectId;
+    try {
+        const resolved = await send(cdp, "DOM.resolveNode", {
+            backendNodeId: match.backendNodeId,
+            objectGroup: "ego-browser",
+        }, match.sessionId);
+        objectId = resolved.object?.objectId;
+        if (!objectId)
+            return false;
+        const response = await send(cdp, "Runtime.callFunctionOn", {
+            functionDeclaration: ELEMENT_VISIBILITY_CALL_FUNCTION,
+            objectId,
+            returnByValue: true,
+            awaitPromise: false,
+        }, match.sessionId);
+        return response?.result?.value === true;
+    }
+    catch {
+        return false;
+    }
+    finally {
+        if (objectId) {
+            await send(cdp, "Runtime.releaseObject", { objectId }, match.sessionId).catch(() => { });
+        }
+    }
+}
 function staleRefError(refId) {
     return new ElementResolutionError(`Stale ref: @${refId}; take a new snapshot`, "permanent");
 }
 function exactRefError(error, refId) {
-    return /(?:no node|could not find node|cannot find node) with given/i.test(String(error))
+    return /(?:no node|could not find node|cannot find node) with given|node with given id does not belong to the document/i.test(String(error))
         ? staleRefError(refId)
         : error;
 }
@@ -10416,10 +10649,16 @@ async function resolveRefObjectIdWithRecoveredFrame(cdp, sessionId, iframeSessio
         // across the whole page is the answer this recovery path wants anyway.
         match = await findUniqueRoleMatch(cdp, allContexts, entry.role, entry.name, `ref @${refId}`, { strictGlobal: true });
     }
-    const result = await send(cdp, "DOM.resolveNode", {
-        backendNodeId: match.backendNodeId,
-        objectGroup: "ego-browser",
-    }, match.sessionId);
+    let result;
+    try {
+        result = await send(cdp, "DOM.resolveNode", {
+            backendNodeId: match.backendNodeId,
+            objectGroup: "ego-browser",
+        }, match.sessionId);
+    }
+    catch (error) {
+        throw exactRefError(error, refId);
+    }
     const objectId = result.object?.objectId;
     if (!objectId) {
         throw new ElementResolutionError(`No objectId for ref @${refId}`, "permanent");
@@ -10474,8 +10713,8 @@ async function validateLocatorBackendNodes(cdp, sessionId, iframeSessions, candi
         locator: parseLocator(candidate.locator),
     }))
         .filter((entry) => entry.locator);
-    const roleCandidates = parsed.filter((entry) => entry.locator.kind === "role");
-    const domCandidates = parsed.filter((entry) => entry.locator.kind !== "role");
+    const roleCandidates = parsed.filter((entry) => isRoleBackedLocator(entry.locator));
+    const domCandidates = parsed.filter((entry) => !isRoleBackedLocator(entry.locator));
     const [roleMatches, domMatches] = await Promise.all([
         validateRoleLocatorBackendNodes(cdp, sessionId, iframeSessions, roleCandidates),
         validateDomLocatorBackendNodes(cdp, sessionId, iframeSessions, domCandidates),
@@ -10497,10 +10736,11 @@ async function validateRoleLocatorBackendNodes(cdp, sessionId, iframeSessions, e
         }
     }))).filter((item) => item !== undefined);
     for (const entry of entries) {
+        const roleLocator = entry.locator.kind === "nth" ? entry.locator.locator : entry.locator;
         const rawMatches = available.flatMap(({ context, tree }) => (tree?.nodes || [])
             .filter((node) => !node.ignored &&
-            normalizeRole(extractAxString(node.role)) === entry.locator.role &&
-            roleNameMatches(extractAxString(node.name), entry.locator.name, entry.locator.nameMode) &&
+            normalizeRole(extractAxString(node.role)) === roleLocator.role &&
+            roleNameMatches(extractAxString(node.name), roleLocator.name, roleLocator.nameMode) &&
             Number.isInteger(node.backendDOMNodeId))
             .map((node) => ({
             backendNodeId: node.backendDOMNodeId,
@@ -10512,9 +10752,14 @@ async function validateRoleLocatorBackendNodes(cdp, sessionId, iframeSessions, e
             .map((match) => `${match.sessionId}\u0000${match.backendNodeId}`));
         const matches = rawMatches.filter((match) => match.frameId ||
             !framedNodeKeys.has(`${match.sessionId}\u0000${match.backendNodeId}`));
-        if (matches.length === 1 &&
-            matches[0].backendNodeId === entry.candidate.backendNodeId &&
-            locatorContextMatchesCandidate(matches[0], entry.candidate, sessionId, iframeSessions)) {
+        const matched = entry.locator.kind === "nth"
+            ? selectNthMatch(matches, entry.locator.index)
+            : matches.length === 1
+                ? matches[0]
+                : undefined;
+        if (matched &&
+            matched.backendNodeId === entry.candidate.backendNodeId &&
+            locatorContextMatchesCandidate(matched, entry.candidate, sessionId, iframeSessions)) {
             valid.add(entry.candidate.index);
         }
     }
@@ -10609,8 +10854,9 @@ function locatorContextMatchesCandidate(context, candidate, pageSessionId, ifram
     return (context.sessionId === expectedSessionId &&
         context.frameId === expectedFrameId);
 }
-async function resolveRawSelectorObjectId(cdp, contexts, selector, { actionability = undefined } = {}) {
+async function resolveRawSelectorObjectId(cdp, contexts, selector, { strictGlobal = false, actionability = undefined, } = {}) {
     const match = await findUniqueRawSelectorContext(cdp, contexts, selector, {
+        strictGlobal,
         actionability,
     });
     const result = await evaluateInContext(cdp, match, match.actionable
@@ -10631,7 +10877,7 @@ async function resolveRawSelectorObjectId(cdp, contexts, selector, { actionabili
             : {}),
     };
 }
-async function findUniqueRawSelectorContext(cdp, contexts, selector, { actionability = undefined } = {}) {
+async function findUniqueRawSelectorContext(cdp, contexts, selector, { strictGlobal = false, actionability = undefined, } = {}) {
     if (actionability) {
         const mainCount = await rawSelectorCount(cdp, contexts[0], selector);
         const mainActionable = mainCount
@@ -10668,14 +10914,18 @@ async function findUniqueRawSelectorContext(cdp, contexts, selector, { actionabi
         }
         throw await rawSelectorCountError(cdp, matches, selector, totalCount);
     }
-    const mainCount = await rawSelectorCount(cdp, contexts[0], selector);
-    if (mainCount > 1) {
-        throw await rawSelectorCountError(cdp, [contexts[0]], selector, mainCount);
-    }
-    if (mainCount === 1)
-        return contexts[0];
     const matches = [];
     let count = 0;
+    const mainCount = await rawSelectorCount(cdp, contexts[0], selector);
+    if (mainCount > 1 && !strictGlobal) {
+        throw await rawSelectorCountError(cdp, [contexts[0]], selector, mainCount);
+    }
+    if (mainCount === 1 && !strictGlobal)
+        return contexts[0];
+    count += mainCount;
+    if (mainCount > 0) {
+        matches.push({ count: mainCount, ...contexts[0] });
+    }
     for (const context of contexts.slice(1)) {
         const candidateCount = await rawSelectorCount(cdp, context, selector);
         count += candidateCount;
@@ -10801,8 +11051,8 @@ function evaluateInContext(cdp, context, expression, returnByValue, objectGroup)
 }
 async function resolveLocatorCenter(cdp, sessionId, locator, iframeSessions) {
     const sessions = pageSessions(sessionId, iframeSessions);
-    if (locator.kind === "role") {
-        const match = await findUniqueRoleMatch(cdp, pageContexts(sessionId, iframeSessions), locator.role, locator.name, locator.raw, { nameMode: locator.nameMode });
+    if (isRoleBackedLocator(locator)) {
+        const match = await findRoleLocatorMatch(cdp, pageContexts(sessionId, iframeSessions), locator, {});
         const result = await send(cdp, "DOM.getBoxModel", { backendNodeId: match.backendNodeId }, match.sessionId);
         return { ...boxModelCenter(result.model), sessionId: match.sessionId };
     }
@@ -10829,12 +11079,8 @@ async function resolveLocatorCenter(cdp, sessionId, locator, iframeSessions) {
     return { x: value.x, y: value.y, sessionId: match.sessionId };
 }
 async function resolveLocatorObjectId(cdp, sessionId, locator, iframeSessions, options = {}) {
-    if (locator.kind === "role") {
-        const match = await findUniqueRoleMatch(cdp, pageContexts(sessionId, iframeSessions), locator.role, locator.name, locator.raw, {
-            nameMode: locator.nameMode,
-            strictGlobal: options.strictGlobal,
-            actionability: options.actionability,
-        });
+    if (isRoleBackedLocator(locator)) {
+        const match = await findRoleLocatorMatch(cdp, pageContexts(sessionId, iframeSessions), locator, options);
         const result = await send(cdp, "DOM.resolveNode", {
             backendNodeId: match.backendNodeId,
             objectGroup: "ego-browser",
@@ -10940,6 +11186,68 @@ async function findUniqueLocatorContext(cdp, contexts, locator, { strictGlobal =
         throw await locatorCountError(cdp, matches, locator, count);
     }
     return matches[0];
+}
+function isRoleBackedLocator(locator) {
+    return (locator?.kind === "role" ||
+        (locator?.kind === "nth" && locator.locator?.kind === "role"));
+}
+function selectNthMatch(matches, index) {
+    const resolved = index < 0 ? matches.length + index : index;
+    return resolved >= 0 && resolved < matches.length
+        ? matches[resolved]
+        : undefined;
+}
+async function collectRoleMatches(cdp, contexts, role, name, nameMode = "exact") {
+    const matchesIn = async (selectedContexts) => {
+        const matches = [];
+        for (const context of selectedContexts) {
+            const result = await send(cdp, "Accessibility.getFullAXTree", context.frameId ? { frameId: context.frameId } : {}, context.sessionId);
+            for (const node of result.nodes || []) {
+                if (!node.ignored &&
+                    normalizeRole(extractAxString(node.role)) === normalizeRole(role) &&
+                    roleNameMatches(extractAxString(node.name), name, nameMode) &&
+                    node.backendDOMNodeId !== undefined &&
+                    node.backendDOMNodeId !== null) {
+                    matches.push({
+                        backendNodeId: node.backendDOMNodeId,
+                        frameId: context.frameId,
+                        ownerFrameId: context.ownerFrameId,
+                        sessionId: context.sessionId,
+                    });
+                }
+            }
+        }
+        return matches;
+    };
+    const rawMainMatches = await matchesIn(contexts.slice(0, 1));
+    const frames = await matchesIn(contexts.slice(1));
+    const framedNodeKeys = new Set(frames
+        .filter((match) => match.frameId)
+        .map((match) => `${match.sessionId}\u0000${match.backendNodeId}`));
+    const main = rawMainMatches.filter((match) => !framedNodeKeys.has(`${match.sessionId}\u0000${match.backendNodeId}`));
+    return { main, frames };
+}
+async function findRoleLocatorMatch(cdp, contexts, locator, options = {}) {
+    if (locator.kind === "role") {
+        return findUniqueRoleMatch(cdp, contexts, locator.role, locator.name, locator.raw, {
+            nameMode: locator.nameMode,
+            strictGlobal: options.strictGlobal,
+            actionability: options.actionability,
+        });
+    }
+    const roleLocator = locator.locator;
+    const { main, frames } = await collectRoleMatches(cdp, contexts, roleLocator.role, roleLocator.name, roleLocator.nameMode);
+    const match = selectNthMatch([...main, ...frames], locator.index);
+    if (!match) {
+        throw new ElementResolutionError(`Locator ${locator.raw} matched 0 elements`, "transient");
+    }
+    if (options.actionability) {
+        const check = await roleMatchActionability(cdp, match, options.actionability);
+        if (!check.actionable) {
+            throw new ElementResolutionError(`Locator ${locator.raw} matched 1 elements, but none can receive input${check.blocker ? `; ${check.blocker}` : ""}`, "transient");
+        }
+    }
+    return match;
 }
 async function findUniqueRoleMatch(cdp, contexts, role, name, raw, { nameMode = "exact", strictGlobal = false, actionability = undefined, } = {}) {
     const matchesIn = async (selectedContexts) => {
@@ -11055,7 +11363,14 @@ async function roleMatchActionability(cdp, match, actionability) {
           }
           const rect = this.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) {
-            return { actionable: false, blocker: "element has a zero-sized bounding box" };
+            return {
+              actionable: false,
+              blocker:
+                "element has a zero-sized bounding box (rect " +
+                Math.round(rect.width) + "x" + Math.round(rect.height) +
+                " at " + Math.round(rect.x) + "," + Math.round(rect.y) +
+                "; viewport " + Math.round(view.innerWidth || 0) + "x" + Math.round(view.innerHeight || 0) + ")"
+            };
           }
           const style = view.getComputedStyle(this);
           if (style.display === "none") {
@@ -11121,7 +11436,7 @@ async function locatorActionableCount(cdp, context, locator, actionability) {
     return Number(result.result?.value || 0);
 }
 async function locatorCountError(cdp, contexts, locator, count) {
-    if (locator.kind === "role") {
+    if (isRoleBackedLocator(locator)) {
         return ambiguityError(`Locator ${locator.raw} matched ${count} elements`);
     }
     return ambiguityError(`Locator ${locator.raw} matched ${count} elements`, await collectMatchDiagnostics(cdp, contexts, buildLocatorElementsJs(locator)));
@@ -11294,7 +11609,12 @@ async function firstActionabilityBlocker(cdp, contexts, elementsExpression, acti
             if (!view) return "element has no browsing context";
             const rect = element.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0) {
-              return "element has a zero-sized bounding box";
+              return (
+                "element has a zero-sized bounding box (rect " +
+                Math.round(rect.width) + "x" + Math.round(rect.height) +
+                " at " + Math.round(rect.x) + "," + Math.round(rect.y) +
+                "; viewport " + Math.round(view.innerWidth || 0) + "x" + Math.round(view.innerHeight || 0) + ")"
+              );
             }
             const style = view.getComputedStyle(element);
             if (style.display === "none") return "element has display: none";
@@ -11665,7 +11985,7 @@ function parseLocator(input) {
     const nth = parseTerminalNth(value);
     if (nth?.valid) {
         const locator = parseLocatorCore(nth.base, raw, true);
-        if (!locator || locator.kind === "role" || locator.kind === "nth") {
+        if (!locator || locator.kind === "nth") {
             return null;
         }
         return { kind: "nth", locator, index: nth.index, raw };
@@ -11703,13 +12023,18 @@ function parseLocatorCore(value, raw, allowRawCss) {
             }
             : null;
     }
-    const roleMatch = /^role:([A-Za-z0-9_-]+)\[name(\*=|=)(.+)\]$/.exec(value);
+    const roleMatch = /^role:([A-Za-z0-9_-]+)(?:\[name(\*=|=)(.+)\])?$/.exec(value);
     if (roleMatch) {
+        const hasName = roleMatch[2] !== undefined;
         return {
             kind: "role",
             role: normalizeRole(roleMatch[1]),
-            nameMode: roleMatch[2] === "*=" ? "substring" : "exact",
-            name: parseLocatorName(roleMatch[3]),
+            nameMode: !hasName
+                ? "any"
+                : roleMatch[2] === "*="
+                    ? "substring"
+                    : "exact",
+            name: hasName ? parseLocatorName(roleMatch[3]) : "",
             raw,
         };
     }
@@ -11745,10 +12070,11 @@ function parseLocatorOrThrow(input) {
     const value = String(input || "").trim();
     if (value.startsWith("loc=") ||
         value.startsWith("role:") ||
+        value.startsWith("role=") ||
         value.startsWith("text=") ||
         value.startsWith("css=") ||
         hasPlaywrightCompatibilitySyntax(value)) {
-        throw new ElementResolutionError(`Invalid locator: ${value}. Expected loc=role:<role>[name="<exact name>"], loc=role:<role>[name*="<name part>"], loc=css:<selector>, loc=href:<substring>, text=..., css=..., a terminal :has-text(...) or :text-is(...), or a terminal >> nth=N`, "permanent");
+        throw new ElementResolutionError(`Invalid locator: ${value}. Expected loc=role:<role>, loc=role:<role>[name="<exact name>"], loc=role:<role>[name*="<name part>"], loc=css:<selector>, loc=href:<substring>, text=..., css=..., a terminal :has-text(...) or :text-is(...), or a terminal >> nth=N`, "permanent");
     }
     return null;
 }
@@ -12006,6 +12332,8 @@ function normalizeText(value) {
         .trim();
 }
 function roleNameMatches(actual, expected, mode = "exact") {
+    if (mode === "any")
+        return true;
     if (mode === "exact")
         return actual === expected;
     return normalizeText(actual)
@@ -15937,16 +16265,22 @@ async function resolveElementPoint(services, sessionId, objectId, options = {}) 
     const expression = `async function(${position ? "position" : ""}) {
     ${helpers}
     if (!this.isConnected) return { error: "element is not connected" };
+    const view = this.ownerDocument?.defaultView;
     let rect = this.getBoundingClientRect();
     let point = ${pointExpression};
     if (rect.width <= 0 || rect.height <= 0 || !point) {
-      return { error: "element is not visible" };
+      return {
+        error: "element is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     if (${requireEnabled ? "true" : "false"} && isActionTargetDisabled(this)) {
       return { error: "element is disabled" };
     }
     const scroll = scrollRequestForPoint(this, point);
-    if (scroll) return { scroll };
+    if (scroll) {
+      return { scroll, layout: elementLayoutDiagnostics(rect, view) };
+    }
     ${strictStabilityExpression}
     point = ${pointExpression};
     if (${hitTest ? "true" : "false"}) {
@@ -15988,6 +16322,21 @@ async function resolveElementPoint(services, sessionId, objectId, options = {}) 
     }
     const pagePoint = await pagePointForFrame(services, sessionId, frameId, point, pageSessionId);
     return { ...pagePoint, local: point };
+}
+function formatLayoutDiagnostics(layout) {
+    const rect = layout?.rect;
+    const viewport = layout?.viewport;
+    if (!rect ||
+        !viewport ||
+        !Number.isFinite(rect.x) ||
+        !Number.isFinite(rect.y) ||
+        !Number.isFinite(rect.width) ||
+        !Number.isFinite(rect.height) ||
+        !Number.isFinite(viewport.width) ||
+        !Number.isFinite(viewport.height)) {
+        return "";
+    }
+    return ` (rect ${rect.width}x${rect.height} at ${rect.x},${rect.y}; viewport ${viewport.width}x${viewport.height})`;
 }
 function wheelMotionServices(services, sessionId) {
     let slowEvent = false;
@@ -16034,7 +16383,8 @@ function sameWheelRequest(a, b) {
  * wheel handler cannot run the action far past its timeout.
  */
 async function bringIntoView(services, sessionId, objectId, input) {
-    const notVisible = () => new ElementResolutionError(`${input.actionName} failed: ${input.subject} is not visible in the viewport`, "transient");
+    let lastLayout;
+    const notVisible = () => new ElementResolutionError(`${input.actionName} failed: ${input.subject} is not visible in the viewport${formatLayoutDiagnostics(lastLayout)}`, "transient");
     let previous;
     let fellBack = false;
     const fallBack = async () => {
@@ -16051,8 +16401,13 @@ async function bringIntoView(services, sessionId, objectId, input) {
     };
     for (let attempt = 0; attempt <= AUTO_SCROLL_ATTEMPTS; attempt += 1) {
         const result = await input.evaluate();
+        if (result?.layout)
+            lastLayout = result.layout;
         if (typeof result?.error === "string") {
-            throw new ElementResolutionError(`${input.actionName} failed: ${result.error}`, "transient");
+            const layoutSuffix = result.error === `${input.subject} is not visible`
+                ? formatLayoutDiagnostics(result.layout)
+                : "";
+            throw new ElementResolutionError(`${input.actionName} failed: ${result.error}${layoutSuffix}`, "transient");
         }
         const scroll = result?.scroll;
         if (!scroll)
@@ -16100,13 +16455,25 @@ async function ensureFrameOwnerInView(services, pageSessionId, frameId, actionNa
     const source = `function() {
     ${SCROLL_TARGET_HELPERS}
     if (!this.isConnected) return { error: "iframe is not connected" };
+    const view = this.ownerDocument?.defaultView;
     const rect = this.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) {
-      return { error: "iframe is not visible" };
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
     }
     const point = actionPointForElement(this);
-    if (!point) return { error: "iframe is not visible" };
-    return { scroll: scrollRequestForPoint(this, point) };
+    if (!point) {
+      return {
+        error: "iframe is not visible",
+        layout: elementLayoutDiagnostics(rect, view),
+      };
+    }
+    return {
+      scroll: scrollRequestForPoint(this, point),
+      layout: elementLayoutDiagnostics(rect, view),
+    };
   }`;
     try {
         await bringIntoView(services, ownerSessionId, objectId, {
@@ -17439,6 +17806,8 @@ class PageNavigationTimeoutError extends Error {
     readyState;
     waitUntil;
     timeoutMs;
+    navigateSent;
+    timings;
     constructor(message, details) {
         super(message);
         this.name = "PageNavigationTimeoutError";
@@ -17448,6 +17817,8 @@ class PageNavigationTimeoutError extends Error {
         this.readyState = details.readyState;
         this.waitUntil = details.waitUntil;
         this.timeoutMs = details.timeoutMs;
+        this.navigateSent = details.navigateSent;
+        this.timings = details.timings;
     }
 }
 // Page.stopLoading is answered by the browser process, so a pending
@@ -17460,7 +17831,6 @@ const STOP_PENDING_NAVIGATION_TIMEOUT_MS = 1_000;
 // deadline decides whether the navigation is still pending.
 const PREVIOUS_DOCUMENT_PROBE_TIMEOUT_MS = 500;
 const NAVIGATION_DEADLINE_PROBE_TIMEOUT_MS = 250;
-const VISIBILITY_FUNCTION = "function(){if(typeof this.checkVisibility==='function')return this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const s=getComputedStyle(this);const r=this.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'&&r.width>0&&r.height>0;}";
 /** Wait for a selector inside one explicit Page session. */
 async function waitForSelectorInPage(services, sessionId, refMap, selector, options = {}, getIframeSessions) {
     if (typeof selector !== "string" || selector.length === 0) {
@@ -17468,12 +17838,12 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
     }
     const timeoutMs = options.timeout ?? 10_000;
     const state = options.state ?? "visible";
+    const checkVisibility = state === "visible" || state === "hidden";
     const deadline = services.now() + timeoutMs;
     let iframeSessions;
     let refreshFrames = false;
     let nextDiscoveryAt = 0;
     while (true) {
-        let resolved;
         try {
             if (!iframeSessions ||
                 (refreshFrames && services.now() >= nextDiscoveryAt)) {
@@ -17481,20 +17851,18 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
                 nextDiscoveryAt = services.now() + FRAME_DISCOVERY_REFRESH_INTERVAL_MS;
                 refreshFrames = false;
             }
-            resolved = await resolveElementObjectId(cdpAdapter(services), sessionId, refMap, selector, iframeSessions);
-            if (state === "attached")
+            const observed = await inspectSelectorState(cdpAdapter(services), sessionId, refMap, selector, iframeSessions, { checkVisibility });
+            if (state === "attached" && observed.matched > 0)
                 return true;
-            if (state !== "detached") {
-                const response = await services.cdp("Runtime.callFunctionOn", {
-                    functionDeclaration: VISIBILITY_FUNCTION,
-                    objectId: resolved.objectId,
-                    returnByValue: true,
-                    awaitPromise: false,
-                }, resolved.sessionId);
-                const visible = response?.result?.value === true;
-                if (state === "visible" ? visible : !visible)
-                    return true;
-            }
+            if (state === "detached" && observed.matched === 0)
+                return true;
+            if (state === "visible" && observed.visible > 0)
+                return true;
+            if (state === "hidden" && observed.visible === 0)
+                return true;
+            // The element may appear or disappear in a newly added iframe; refresh
+            // frame sessions at a throttled cadence while polling.
+            refreshFrames = true;
         }
         catch (error) {
             // Frame discovery is bounded by the remaining budget; a transport timeout
@@ -17508,21 +17876,12 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
             if (error instanceof ElementResolutionError) {
                 if (state === "detached" || state === "hidden")
                     return true;
-                // The element may live in an iframe that appears later; re-enumerate
-                // frames at a throttled cadence while polling.
                 refreshFrames = true;
             }
             else {
                 // A frame or its session vanished: rediscover before the next attempt.
                 refreshFrames = true;
                 nextDiscoveryAt = 0;
-            }
-        }
-        finally {
-            if (resolved?.objectId) {
-                await services
-                    .cdp("Runtime.releaseObject", { objectId: resolved.objectId }, resolved.sessionId)
-                    .catch(() => { });
             }
         }
         const remaining = deadline - services.now();
@@ -17533,8 +17892,7 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
     throw new Error(`page.waitForSelector timed out after ${timeoutMs}ms: ${selector}`);
 }
 function isRetryableSelectorWaitError(error, pageSessionId) {
-    if (isTransientElementError(error) ||
-        isTransientNavigationContextError(error))
+    if (isTransientElementError(error) || isExecutionContextLostError(error))
         return true;
     // A lost iframe session is recovered by rediscovery. A lost Page session is
     // terminal: never report a closed page as "hidden" or keep polling it.
@@ -17559,7 +17917,7 @@ async function waitForURLInPage(services, sessionId, expected, options = {}, hoo
                 if (services.now() >= deadline)
                     break;
             }
-            else if (!isTransientNavigationContextError(error)) {
+            else if (!isExecutionContextLostError(error)) {
                 throw error;
             }
         }
@@ -17712,9 +18070,14 @@ function invalidURLGlobError(glob, reason) {
 /** Navigate one Page and wait for the selected state of this navigation. */
 async function navigateInPage(services, sessionId, url, options) {
     const { timeoutMs, waitUntil, referer } = options;
-    const deadline = options.deadline ?? services.now() + timeoutMs;
+    const enteredAt = services.now();
+    const startedAt = options.startedAt ??
+        (options.deadline !== undefined ? options.deadline - timeoutMs : enteredAt);
+    const deadline = options.deadline ?? startedAt + timeoutMs;
     let committed = false;
     let navigateSent = false;
+    let navigateSentAt;
+    let committedAt;
     let previousFrame = {};
     let navigation = {};
     try {
@@ -17732,6 +18095,7 @@ async function navigateInPage(services, sessionId, url, options) {
         // actually dispatched may be stopped later.
         const navigateBudgetMs = navigationTimeRemaining(services, deadline, timeoutMs, waitUntil);
         navigateSent = true;
+        navigateSentAt = services.now();
         const response = await services.cdp("Page.navigate", {
             url,
             ...(referer === undefined ? {} : { referrer: referer }),
@@ -17745,6 +18109,7 @@ async function navigateInPage(services, sessionId, url, options) {
         }
         await waitForNavigationCommit(services, sessionId, navigation, deadline, timeoutMs, waitUntil);
         committed = true;
+        committedAt = services.now();
         if (waitUntil === "commit")
             return;
         await waitForLoadStateInPage(services, sessionId, waitUntil, {
@@ -17753,9 +18118,13 @@ async function navigateInPage(services, sessionId, url, options) {
     }
     catch (error) {
         if (services.now() >= deadline || isLoadStateTimeout(error)) {
+            const failedAt = services.now();
             let probe = committed ? "committed" : "not-committed";
+            let probedFrame;
             if (!committed && navigateSent) {
-                probe = await probeNavigation(services, sessionId, navigation, previousFrame);
+                const result = await probeNavigation(services, sessionId, navigation, previousFrame);
+                probe = result.outcome;
+                probedFrame = result.frame;
             }
             // Chromium suspends every renderer-bound command while a main-frame
             // navigation has started but not committed, so leaving it pending would
@@ -17777,12 +18146,23 @@ async function navigateInPage(services, sessionId, url, options) {
             const state = committed
                 ? await currentDocumentState(services, sessionId)
                 : {};
+            const timings = computeNavigationTimings({
+                startedAt,
+                enteredAt,
+                navigateSentAt,
+                committedAt,
+                committed,
+                failedAt,
+            });
             throw navigationTimeout(timeoutMs, waitUntil, {
                 committed,
                 ...state,
                 stopped,
                 pending: probe === "unresponsive",
+                navigateSent,
                 requestedUrl: url,
+                previousUrl: probedFrame?.url || previousFrame.url,
+                timings,
             });
         }
         throw error;
@@ -17814,14 +18194,18 @@ async function probeNavigation(services, sessionId, navigation, previousFrame) {
         frame = await mainFrame(services, sessionId, NAVIGATION_DEADLINE_PROBE_TIMEOUT_MS);
     }
     catch (error) {
-        if (isCdpTimeout(error, "Page.getFrameTree"))
-            return "unresponsive";
+        if (isCdpTimeout(error, "Page.getFrameTree")) {
+            return { outcome: "unresponsive" };
+        }
         // Any other failure is not evidence of a pending navigation.
-        return "not-committed";
+        return { outcome: "not-committed" };
     }
-    return frameShowsNavigation(frame, navigation, previousFrame)
-        ? "committed"
-        : "not-committed";
+    return {
+        outcome: frameShowsNavigation(frame, navigation, previousFrame)
+            ? "committed"
+            : "not-committed",
+        frame,
+    };
 }
 /** The main frame, or an empty record when the Page does not answer in time. */
 async function mainFrameIfResponsive(services, sessionId, timeoutMs) {
@@ -17895,8 +18279,8 @@ async function reloadInPage(services, sessionId, options) {
             // call on this Page, so stop it before reporting the timeout.
             const pending = !committed &&
                 reloadSent &&
-                (await probeNavigation(services, sessionId, {}, previousFrame)) ===
-                    "unresponsive";
+                (await probeNavigation(services, sessionId, {}, previousFrame))
+                    .outcome === "unresponsive";
             throw reloadTimeout(timeoutMs, waitUntil, pending
                 ? pendingNavigationNote("the reload", await stopPendingNavigation(services, sessionId, {}, previousFrame), "page.reload({ timeout })")
                 : "");
@@ -17972,6 +18356,49 @@ function navigationTimeRemaining(services, deadline, timeoutMs, waitUntil) {
         throw navigationTimeout(timeoutMs, waitUntil);
     return remaining;
 }
+function computeNavigationTimings(input) {
+    const queueMs = Math.max(0, Math.round(input.enteredAt - input.startedAt));
+    if (input.navigateSentAt === undefined) {
+        return {
+            setupMs: Math.max(0, Math.round(input.failedAt - input.startedAt)),
+            queueMs,
+        };
+    }
+    const setupMs = Math.max(0, Math.round(input.navigateSentAt - input.startedAt));
+    if (!input.committed) {
+        return {
+            setupMs,
+            queueMs,
+            commitMs: Math.max(0, Math.round(input.failedAt - input.navigateSentAt)),
+        };
+    }
+    if (input.committedAt !== undefined) {
+        return {
+            setupMs,
+            queueMs,
+            commitMs: Math.max(0, Math.round(input.committedAt - input.navigateSentAt)),
+            loadMs: Math.max(0, Math.round(input.failedAt - input.committedAt)),
+        };
+    }
+    return {
+        setupMs,
+        queueMs,
+        commitMs: Math.max(0, Math.round(input.failedAt - input.navigateSentAt)),
+    };
+}
+function formatNavigationTimings(waitUntil, timings) {
+    if (!timings)
+        return "";
+    const setup = timings.queueMs > 0 && timings.queueMs < timings.setupMs
+        ? `setup ${timings.setupMs}ms (lock/session ${timings.queueMs}ms)`
+        : `setup ${timings.setupMs}ms`;
+    const parts = [setup];
+    if (timings.commitMs !== undefined)
+        parts.push(`commit ${timings.commitMs}ms`);
+    if (timings.loadMs !== undefined)
+        parts.push(`${waitUntil} ${timings.loadMs}ms`);
+    return ` [timing: ${parts.join(", ")}]`;
+}
 function navigationTimeout(timeoutMs, waitUntil, details = {}) {
     const committed = details.committed === true;
     const stopped = details.stopped === true;
@@ -17980,26 +18407,42 @@ function navigationTimeout(timeoutMs, waitUntil, details = {}) {
         const where = `${details.url ? ` at ${JSON.stringify(details.url)}` : ""}${details.readyState ? ` with document.readyState=${JSON.stringify(details.readyState)}` : ""}`;
         state = stopped
             ? `; navigation committed${where}, but its loading was stopped at the deadline. Call page.reload({ timeout }) if the rest of the document is required.`
-            : `; navigation committed${where}. ${navigationTimeoutNextStep(waitUntil)}`;
+            : `; navigation committed${where}. ${navigationTimeoutNextStep(waitUntil, details.readyState)}`;
     }
     else if (stopped || details.pending) {
         state = pendingNavigationNote(`the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""}`, stopped ? "stopped" : "unresponsive", "page.goto(url, { timeout })");
     }
-    return new PageNavigationTimeoutError(`page.goto timed out after ${timeoutMs}ms waiting for ${waitUntil}${state}`, {
+    else if (details.navigateSent === false) {
+        state = `; the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""} was never sent before the deadline — task-space concurrency or session setup used the timeout; reduce concurrency or increase timeout.`;
+    }
+    else if (details.navigateSent === true) {
+        const showing = details.previousUrl
+            ? `the Page still shows ${JSON.stringify(details.previousUrl)}`
+            : "the Page still shows its previous document";
+        state = `; the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""} did not commit (${showing}). Retry page.goto(url, { timeout }) with a longer timeout.`;
+    }
+    const timingNote = formatNavigationTimings(waitUntil, details.timings);
+    return new PageNavigationTimeoutError(`page.goto timed out after ${timeoutMs}ms waiting for ${waitUntil}${state}${timingNote}`, {
         committed,
         stopped,
         url: details.url,
         readyState: details.readyState,
         waitUntil,
         timeoutMs,
+        navigateSent: details.navigateSent,
+        timings: details.timings,
     });
 }
-function navigationTimeoutNextStep(waitUntil) {
+function navigationTimeoutNextStep(waitUntil, readyState) {
     if (waitUntil === "commit") {
         return "Continue on this Page; the requested document has committed.";
     }
     if (waitUntil === "networkidle") {
         return 'Continue when the needed DOM state is observable, or call page.waitForLoadState("networkidle") if network quiescence is required.';
+    }
+    if (waitUntil === "load" &&
+        (readyState === "interactive" || readyState === "complete")) {
+        return 'Continue on this Page—the DOM is already readable with page.snapshot() or page.evaluate() (do not call page.goto() again); call page.waitForLoadState("load") only if subresources must finish loading.';
     }
     return `Continue on this Page; call page.waitForLoadState(${JSON.stringify(waitUntil)}) if that lifecycle state is still required.`;
 }
@@ -18070,7 +18513,7 @@ async function waitForDocumentReadyState(services, sessionId, state, timeoutMs) 
             // those transitions and individual probe timeouts within the Page-level
             // wait budget instead of leaking a CDP implementation detail.
             if (!isRuntimeEvaluateTimeout(error) &&
-                !isTransientNavigationContextError(error)) {
+                !isExecutionContextLostError(error)) {
                 throw error;
             }
             if (services.now() >= deadline)
@@ -18095,13 +18538,6 @@ function isRuntimeEvaluateTimeout(error) {
 function isCdpTimeout(error, method) {
     return (error instanceof Error &&
         error.message.includes(`CDP request timed out: ${method}`));
-}
-function isTransientNavigationContextError(error) {
-    if (!(error instanceof Error))
-        return false;
-    return (error.message.includes("Execution context was destroyed") ||
-        error.message.includes("Cannot find context with specified id") ||
-        error.message.includes("Inspected target navigated"));
 }
 async function waitForNetworkIdle(services, sessionId, timeoutMs, idleMs) {
     const deadline = services.now() + timeoutMs;
@@ -19266,6 +19702,9 @@ function isRetryableResolutionError(error, pageSessionId) {
     if (isTransientElementError(error)) {
         return !error.message.startsWith("Unknown ref:");
     }
+    if (isExecutionContextLostError(error)) {
+        return true;
+    }
     return (isSessionLostError(error) &&
         typeof error.sessionId === "string" &&
         error.sessionId !== pageSessionId);
@@ -19697,6 +20136,7 @@ const baseDefaultServices = {
     get platform() {
         return state.platform;
     },
+    hostNavigationTimeouts: new Map(),
 };
 /**
  * Create a TaskSpace object around a resolved native task-space descriptor.
@@ -20060,7 +20500,11 @@ class TaskSpace {
             // The round-end status line reports what stayed open, user Pages
             // marked, so finish() itself prints nothing here.
             const kept = readyRoundStatus(ledger, tabs).pages.filter((page) => !closedManagedLabelSet.has(page.label));
-            recordRoundSpaceStatus(this.id, { state: "finished", pages: kept });
+            recordRoundSpaceStatus(this.id, {
+                state: "finished",
+                pages: kept,
+                createdByUser: this.createdBy === "user",
+            });
             await this.#discardTerminalState({ retain: true });
             return {
                 spaceId: this.spaceId,
@@ -20120,6 +20564,7 @@ class TaskSpace {
         }
         this.#stopBackgroundPageDiscovery();
         clearSpacePageNotices(this.spaceId);
+        clearSpaceHostNavigationTimeouts(this.#services.hostNavigationTimeouts, this.spaceId);
     }
     /**
      * Explain an unknown Page label in task-lifecycle terms: the same ledger miss
@@ -20533,17 +20978,36 @@ class Page {
         validatePublicApiOptions("Page.goto", options);
         const timeoutMs = options.timeout ?? 15_000;
         const waitUntil = options.waitUntil ?? "load";
+        const startedAt = this.#services.now();
         const page = await this.#resolve();
-        const deadline = this.#services.now() + timeoutMs;
-        const { receipt } = await this.#runActionBoundary(page, async (sessionId) => {
-            await navigateInPage(this.#services, sessionId, url, {
-                referer: options.referer,
-                timeoutMs,
-                waitUntil,
-                deadline,
-            });
-        }, { inputAction: false, sessionTimeoutMs: timeoutMs });
-        return receipt;
+        const deadline = startedAt + timeoutMs;
+        const host = navigationTimeoutHost(url);
+        try {
+            const { receipt } = await this.#runActionBoundary(page, async (sessionId) => {
+                await navigateInPage(this.#services, sessionId, url, {
+                    referer: options.referer,
+                    timeoutMs,
+                    waitUntil,
+                    deadline,
+                    startedAt,
+                });
+            }, { inputAction: false, sessionTimeoutMs: timeoutMs });
+            if (host) {
+                clearHostNavigationTimeout(this.#services.hostNavigationTimeouts, this.spaceId, host);
+            }
+            return receipt;
+        }
+        catch (error) {
+            if (host &&
+                error instanceof PageNavigationTimeoutError &&
+                error.navigateSent !== false) {
+                const count = recordHostNavigationTimeout(this.#services.hostNavigationTimeouts, this.spaceId, host);
+                if (count >= REPEATED_HOST_TIMEOUT_THRESHOLD) {
+                    error.message += ` ${host} has timed out ${count} times in a row; try another source or report the site as unavailable instead of retrying.`;
+                }
+            }
+            throw error;
+        }
     }
     async reload(options = {}) {
         validatePublicApiOptions("Page.reload", options);
@@ -20566,13 +21030,13 @@ class Page {
             ? parseRef(options.root)
             : undefined;
         if (options.scope === "subtree" && options.root === undefined) {
-            throw pageSnapshotOptionsError("page.snapshot subtree scope requires root to be a snapshot ref such as @21");
+            throw pageSnapshotOptionsError("page.snapshot subtree scope requires root to be a snapshot ref such as @21 or a unique locator");
         }
         if (options.scope !== "subtree" && options.root !== undefined) {
             throw pageSnapshotOptionsError("page.snapshot root is only supported when scope is subtree");
         }
-        if (options.root !== undefined && !rootRefId) {
-            throw pageSnapshotOptionsError("page.snapshot root must be a snapshot ref such as @21");
+        if (options.root !== undefined && options.root.trim().length === 0) {
+            throw pageSnapshotOptionsError("page.snapshot root must be a non-empty snapshot ref or locator");
         }
         const page = await this.#resolve();
         // Exclusive: the native snapshot reads whichever tab is in front, so no
@@ -20606,7 +21070,24 @@ class Page {
             }
             const { root: _root, ...snapshotOptions } = options;
             const snapshotScope = options.scope ?? "only_within_viewport";
+            const resolveLocatorRoot = async () => {
+                const iframeSessions = await this.#frameSessions(page);
+                const resolved = await resolveElementBackendNode({
+                    sendRaw: (method, params = {}, targetSessionId) => this.#services.cdp(method, params, targetSessionId),
+                }, sessionId, options.root, iframeSessions);
+                root = resolved.backendNodeId;
+                rootFrameId =
+                    resolved.frameId && resolved.frameId !== page.targetId
+                        ? resolved.frameId
+                        : undefined;
+                rootContext = resolved.frameId
+                    ? { frameId: resolved.frameId, frameProvenance: "frame" }
+                    : { frameProvenance: "page" };
+            };
             const capture = async () => {
+                if (!rootRefId && options.root !== undefined) {
+                    await resolveLocatorRoot();
+                }
                 const result = await this.#services.snapshot({
                     ...snapshotOptions,
                     ...(root === undefined ? {} : { root }),
@@ -20644,11 +21125,17 @@ class Page {
                         throw new ElementResolutionError(`Stale ref: @${rootRefId}; take a new snapshot`, "permanent");
                     }
                 }
-                const changed = (result?.refs || []).some((ref) => {
-                    const documentId = pageRefDocumentId(ref, documents);
-                    return (!documentId ||
-                        documentId !== pageRefDocumentId(ref, beforeDocuments));
-                });
+                const rootChanged = !rootRefId &&
+                    options.root !== undefined &&
+                    (!pageRefDocumentId(rootContext ?? {}, documents) ||
+                        pageRefDocumentId(rootContext ?? {}, documents) !==
+                            pageRefDocumentId(rootContext ?? {}, beforeDocuments));
+                const changed = rootChanged ||
+                    (result?.refs || []).some((ref) => {
+                        const documentId = pageRefDocumentId(ref, documents);
+                        return (!documentId ||
+                            documentId !== pageRefDocumentId(ref, beforeDocuments));
+                    });
                 if (!changed)
                     break;
                 if (attempt >= SNAPSHOT_DOCUMENT_CHANGE_RETRIES) {
@@ -21706,7 +22193,7 @@ class Page {
             ? await this.#stopPendingNavigation(error.sessionId)
             : "unknown";
         if (recovered === "hung") {
-            described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung. Continue on a new Page from task.newPage(), or close this Page and open it again.`;
+            described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog. If a dialog may be open from an earlier step, call page.acceptDialog() or page.dismissDialog(); otherwise continue on a new Page from task.newPage(), or close this Page and open it again.`;
         }
         else if (recovered === "unknown") {
             described.message =
@@ -21972,11 +22459,7 @@ function waitForFunctionTimeoutError(spaceId, pageLabel, timeoutMs, lastUrl, las
     return new Error(`page.waitForFunction timed out after ${timeoutMs}ms on page ${pageLabel}; last URL was ${JSON.stringify(lastUrl)}${title}.${popupHint}`);
 }
 function isRetryablePageEvaluationError(error) {
-    if (!(error instanceof Error))
-        return false;
-    return (error.message.includes("Execution context was destroyed") ||
-        error.message.includes("Cannot find context with specified id") ||
-        error.message.includes("Inspected target navigated"));
+    return isExecutionContextLostError(error);
 }
 function isRuntimeEvaluateTransportTimeout(error) {
     return ((isCdpRequestTimeoutError(error) && error.method === "Runtime.evaluate") ||
@@ -22217,8 +22700,11 @@ async function fetchInPage({ url, options, timeoutMs, responseType, }) {
             return { fetchError: `page.fetch timed out after ${timeoutMs}ms` };
         }
         let requestUrl = url;
+        let crossOrigin = false;
         try {
-            requestUrl = new URL(url, window.location.href).href;
+            const resolved = new URL(url, window.location.href);
+            requestUrl = resolved.href;
+            crossOrigin = resolved.origin !== window.location.origin;
         }
         catch {
             // Keep the caller's URL when it cannot be resolved in the Page.
@@ -22226,9 +22712,12 @@ async function fetchInPage({ url, options, timeoutMs, responseType, }) {
         const detail = error instanceof Error
             ? `${error.name}: ${error.message}`
             : String(error);
+        const hint = crossOrigin
+            ? ". Navigate to that origin first or open the URL with page.goto() instead."
+            : "";
         return {
             fetchError: `page.fetch uses window.fetch and obeys browser CORS. ` +
-                `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}`,
+                `Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}${hint}`,
         };
     }
     finally {
@@ -22405,6 +22894,46 @@ function configuredPageBudget() {
     const configured = Number(process.env.EGO_BROWSER_PAGE_BUDGET || 8);
     return Number.isInteger(configured) && configured > 0 ? configured : 8;
 }
+const REPEATED_HOST_TIMEOUT_THRESHOLD = 2;
+const MAX_HOST_TIMEOUT_ENTRIES = 200;
+function navigationTimeoutHost(url) {
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return undefined;
+        }
+        return parsed.host.toLowerCase() || undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function recordHostNavigationTimeout(tracker, spaceId, host) {
+    if (!tracker)
+        return 0;
+    const key = `${spaceId}\0${host}`;
+    const count = (tracker.get(key) ?? 0) + 1;
+    tracker.delete(key);
+    if (tracker.size >= MAX_HOST_TIMEOUT_ENTRIES) {
+        const oldest = tracker.keys().next().value;
+        if (oldest !== undefined)
+            tracker.delete(oldest);
+    }
+    tracker.set(key, count);
+    return count;
+}
+function clearHostNavigationTimeout(tracker, spaceId, host) {
+    tracker?.delete(`${spaceId}\0${host}`);
+}
+function clearSpaceHostNavigationTimeouts(tracker, spaceId) {
+    if (!tracker || tracker.size === 0)
+        return;
+    const prefix = `${spaceId}\0`;
+    for (const key of tracker.keys()) {
+        if (key.startsWith(prefix))
+            tracker.delete(key);
+    }
+}
 
 /**
  * List Agent-owned and user-owned spaces exposed by ego lite.
@@ -22447,7 +22976,11 @@ async function profiles() {
  * bridge when real commands run, not here. The rows below describe what each helper
  * does when the target space is user-owned:
  *
- *   taskSpace / useOrCreateTaskSpace    -> by name: throws EGO_TASK_SPACE_NAME_IN_USE;
+ *   createTaskSpace                     -> existing name throws EGO_TASK_SPACE_NAME_IN_USE
+ *                                          (never reuses or takes over an existing space)
+ *   useTaskSpace                        -> missing space throws EGO_TASK_SPACE_NOT_FOUND;
+ *                                          user-owned space throws EGO_TASK_SPACE_INACTIVE
+ *   taskSpace / useOrCreateTaskSpace    -> (deprecated compat) by name: throws EGO_TASK_SPACE_NAME_IN_USE;
  *                                          by id: selects it unclaimed (user-control error surfaces)
  *   switchTaskSpace                     -> throws (agent-owned only)
  *   claimTaskSpace                      -> claims it (ownership transfers to the agent), then selects it
@@ -22496,19 +23029,20 @@ async function newTaskSpace(name, profileId) {
     return (await createTaskSpaceResolution(name, profileId)).descriptor;
 }
 async function createTaskSpaceResolution(name, profileId, options = {}) {
+    const op = options.op ?? "newTaskSpace";
     const ego = globalThis.ego;
     if (!ego || typeof ego.createTaskSpace !== "function") {
-        throw new Error("newTaskSpace requires ego.createTaskSpace");
+        throw new Error(`${op} requires ego.createTaskSpace`);
     }
     // Do not pass an explicit undefined: older native bindings reject extra
     // arguments, while newer builds accept profileId as the second argument.
-    const created = normalizeTaskSpace(await invokeEgo("newTaskSpace", () => profileId === undefined
+    const created = normalizeTaskSpace(await invokeEgo(op, () => profileId === undefined
         ? ego.createTaskSpace(name)
         : ego.createTaskSpace(name, profileId)));
     if (!created) {
-        throw new Error("newTaskSpace returned an invalid task space");
+        throw new Error(`${op} returned an invalid task space`);
     }
-    taskSpaceNumericId(created, "newTaskSpace");
+    taskSpaceNumericId(created, op);
     // The native create response currently omits ownership on some ego lite
     // builds. Creation through this Agent API is itself authoritative.
     const createdByAgent = {
@@ -22517,7 +23051,7 @@ async function createTaskSpaceResolution(name, profileId, options = {}) {
     };
     const descriptor = options.select === false
         ? createdByAgent
-        : await selectTaskSpace(ego, createdByAgent, "newTaskSpace");
+        : await selectTaskSpace(ego, createdByAgent, op);
     return {
         descriptor,
         created: true,
@@ -22583,6 +23117,87 @@ async function resolveTaskSpace(nameOrId, options = {}) {
     throw new Error(`useOrCreateTaskSpace cannot use task space ${JSON.stringify(nameOrId)} with ownership ${JSON.stringify(existing.ownership)}`);
 }
 /**
+ * Create a new Agent-owned task space and return its v2 TaskSpace handle.
+ * Starts with managed Page `p1`. Fails with EGO_TASK_SPACE_NAME_IN_USE if a
+ * space with the same name already exists.
+ * @param {string} name Task space name.
+ * @param {{profileId?:string}} [options] Creation options.
+ * @returns {Promise<import('./page-model.js').TaskSpace>}
+ */
+async function createTaskSpace(name, options = {}) {
+    assertTaskSpaceName("createTaskSpace", name);
+    validatePublicApiOptions("createTaskSpace", options);
+    const spaces = await listTaskSpaces();
+    const existing = spaces.find((space) => space.name === name);
+    if (existing) {
+        if (existing.ownership === "user") {
+            throw buildEgoError({
+                error: [
+                    `A task space named ${JSON.stringify(name)} already exists and belongs to the user.`,
+                    `Do not take it over on your own. Ask the user whether to work in it; only if they agree, call claimTaskSpace(${JSON.stringify(name)}).`,
+                    "Otherwise use a different task space name.",
+                ].join("\n"),
+                error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+            }, "createTaskSpace");
+        }
+        if (existing.ownership === "agentDelegatedToUser") {
+            throw buildEgoError({
+                error: [
+                    `A task space named ${JSON.stringify(name)} already exists and is currently under the user's control.`,
+                    `Do not take it over on your own. Ask the user before calling takeOverTaskSpace(${JSON.stringify(name)}), or choose a different task space name.`,
+                ].join("\n"),
+                error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+            }, "createTaskSpace");
+        }
+        throw buildEgoError({
+            error: `A task space named ${JSON.stringify(name)} already exists. Call useTaskSpace(${JSON.stringify(name)}) to continue in it, or choose a different task space name.`,
+            error_code: "EGO_TASK_SPACE_NAME_IN_USE",
+        }, "createTaskSpace");
+    }
+    return initializeResolvedTaskSpace(await createTaskSpaceResolution(name, options.profileId, {
+        select: false,
+        op: "createTaskSpace",
+    }));
+}
+/**
+ * Return the v2 TaskSpace handle for an existing Agent-owned task space.
+ * Never creates a new space. Fails with EGO_TASK_SPACE_NOT_FOUND if missing.
+ * @param {string|number} nameOrId Task space name or numeric id.
+ * @returns {Promise<import('./page-model.js').TaskSpace>}
+ */
+async function useTaskSpace(nameOrId, extra) {
+    assertTaskSpaceLocator("useTaskSpace", nameOrId);
+    if (extra !== undefined) {
+        throw new TypeError("useTaskSpace takes only nameOrId; options such as profileId belong on createTaskSpace(name, { profileId })");
+    }
+    const spaces = await listTaskSpaces();
+    const existing = findMatchingTaskSpace(spaces, nameOrId);
+    if (!existing) {
+        const openNames = spaces
+            .filter((space) => isAgentOwned(space.ownership) && space.name)
+            .map((space) => JSON.stringify(space.name));
+        const available = openNames.length > 0
+            ? ` Open Agent task spaces: ${openNames.join(", ")}.`
+            : "";
+        throw buildEgoError({
+            error: `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ` +
+                `useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name)). ` +
+                `If this space existed earlier in the task, do not recreate it on your own — stop and ask the user how to proceed.`,
+            error_code: "EGO_TASK_SPACE_NOT_FOUND",
+        }, "useTaskSpace");
+    }
+    if (isAgentOwned(existing.ownership)) {
+        return initializeResolvedTaskSpace({
+            descriptor: existing,
+            created: false,
+        });
+    }
+    if (existing.ownership === "user") {
+        throw buildEgoError({ error_code: "EGO_TASK_SPACE_INACTIVE" }, "useTaskSpace");
+    }
+    throw new Error(`useTaskSpace cannot use task space ${describeLocator(nameOrId)} with ownership ${JSON.stringify(existing.ownership)}`);
+}
+/**
  * Return the v2 object handle for an existing task space, or create the space
  * when a string name does not exist.
  * @param {string|number} nameOrId Task space name or numeric id.
@@ -22632,7 +23247,12 @@ async function initializeResolvedTaskSpace(resolution) {
 async function claimTaskSpace(nameOrId) {
     const space = await findTaskSpace(nameOrId, "claimTaskSpace");
     const claimed = await claimResolvedTaskSpace(space, "claimTaskSpace");
-    const task = createTaskSpaceHandle({ ...claimed, ownership: "agent" });
+    const task = createTaskSpaceHandle({
+        // The native claim response omits who created the space; the listing has it.
+        createdBy: space.createdBy,
+        ...claimed,
+        ownership: "agent",
+    });
     await captureTaskSpaceUserBoundary(task);
     await initializeTaskSpaceHandle(task);
     return task;
@@ -22900,6 +23520,8 @@ function helperContext(extra = {}, { printHelp = (text) => bufferOutput(`${text}
         listTaskSpaces,
         switchTaskSpace,
         newTaskSpace,
+        createTaskSpace,
+        useTaskSpace,
         taskSpace,
         useOrCreateTaskSpace,
         claimTaskSpace,
@@ -23007,7 +23629,7 @@ Read the ego-browser skill for the default workflow and examples.
 
 Typical usage:
   ego-browser <<'JS'
-  const task = await taskSpace('demo')
+  const task = await createTaskSpace('demo')
   const page = task.page('p1')
   await page.goto('https://example.com')
   console.log(await page.snapshot())
@@ -23017,7 +23639,7 @@ Helpers are pre-imported and the browser connection is prepared automatically.
 `;
 const USAGE = `Usage:
   ego-browser <<'JS'
-  const task = await taskSpace('demo')
+  const task = await createTaskSpace('demo')
   const page = task.page('p1')
   await page.goto('https://example.com')
   console.log(await page.snapshot())
@@ -23377,4 +23999,4 @@ function exposeEgoMethods(target, ego) {
     }
 }
 
-export { INTERNAL_URL_PREFIXES, NAME, __testing, browserFetch, captureScreenshot, cdp, claimTaskSpace, click, closeTab, completeTaskSpace, currentTab, dispatchKey$1 as dispatchKey, disposeEgoSdk, doubleClick, dragMouse, drainEvents, elementCenter, ensureRealTab, fillInput, gotoAndWait, gotoUrl, handOffTaskSpace, helperContext, hover, iframeTarget, installEgoSdk, js, listTabs, listTaskSpaces, loadAgentHelpers, newTaskSpace, openOrReuseTab, pageInfo, pressKey, profiles, runMain, scroll, scrollBy, scrollToBottomUntil, serverFetch, snapshot, snapshotRaw, snapshotText, switchTab, switchTaskSpace, takeOverTaskSpace, taskSpace, typeText, uploadFile, useOrCreateTaskSpace, wait, waitForAgentControl, waitForElement, waitForLoad, waitForNetworkIdle$1 as waitForNetworkIdle };
+export { INTERNAL_URL_PREFIXES, NAME, __testing, browserFetch, captureScreenshot, cdp, claimTaskSpace, click, closeTab, completeTaskSpace, createTaskSpace, currentTab, dispatchKey$1 as dispatchKey, disposeEgoSdk, doubleClick, dragMouse, drainEvents, elementCenter, ensureRealTab, fillInput, gotoAndWait, gotoUrl, handOffTaskSpace, helperContext, hover, iframeTarget, installEgoSdk, js, listTabs, listTaskSpaces, loadAgentHelpers, newTaskSpace, openOrReuseTab, pageInfo, pressKey, profiles, runMain, scroll, scrollBy, scrollToBottomUntil, serverFetch, snapshot, snapshotRaw, snapshotText, switchTab, switchTaskSpace, takeOverTaskSpace, taskSpace, typeText, uploadFile, useOrCreateTaskSpace, useTaskSpace, wait, waitForAgentControl, waitForElement, waitForLoad, waitForNetworkIdle$1 as waitForNetworkIdle };

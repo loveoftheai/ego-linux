@@ -1020,3 +1020,93 @@ Justin 要求全都要解决，不接受平台限制收尾。本轮在 binding �
   可用，155 单例与全量已验证，无回归。
 - VERSION → `0.6.0.16-linux.20`；README 版本映射行 + PDF shim 条目更新；
   上游 clone 仍在 e24865d 且干净。
+
+## 2026-12-09（每日同步）：linux.21——上游 main head aa6659c（v2.3.0 正式版线）
+
+上游判定：最新 v* tag 前进到 `v2.3.0`（`70bc9c5`，2026-12-08 12:58，
+Merge PR #890，版本 bump 到 2.3.0）；`origin/main` HEAD 前进到
+`aa6659c`（2026-12-08 13:10，Merge PR #892，从 dev 同步），按提交日期新
+于 tag。`aa6659c` 是基线 `f35c165` 的直系后继（merge-base 即
+`f35c165`，其上新增 44 个提交），无倒退；目标取 main head `aa6659c`。
+`origin/dev` HEAD 与 main 相同（`aa6659c`）。
+
+上游变化（SDK，`package/ego-browser` 33 文件、+2943/-278 行；另有
+README 多语言同步、CI 与 star-history 等外围改动，port 不消费）：
+- `taskSpace` 拆成 `createTaskSpace` / `useTaskSpace`（8283281）：
+  `taskSpace` 保留但标记 deprecated，仍可用；新 API 语义——create 已存在
+  的名字报 `EGO_TASK_SPACE_NAME_IN_USE`，use 不存在的空间报
+  `EGO_TASK_SPACE_NOT_FOUND`。port 绑定层早已用 create/useTaskSpace（见
+  `src/ego-bindings.js`），无需改动。
+- 多匹配等待与定位器（d2bd9cd）：wait 允许多匹配、label/control 命中、
+  role nth、更清晰的恢复错误；`element-resolver.ts`（+519 行）与
+  `page-waits.ts`（+224 行）重写，`page-model.ts`（+200 行）、
+  `helpers.ts`（+137 行）、`page-actions.ts`、`action-target.ts` 跟进；
+  单元测试新增 25 例（总数 726 → 751）。
+- SKILL.md（+100/-~ 行）：围绕 create/useTaskSpace 重写（"Starting and
+  ending a reply"、"Using several Pages"），等待改为条件式（只等已知条件，
+  不猜 selector/URL），locator 表新增 `loc=role:` / `loc=href:` /
+  `xpath=` 等形式；`round-status.ts` 的 finish 保留提示改写（"kept p2
+  for the user; when the user is done with it, claim the space and call
+  finish({ keep: [] })"）。
+- 其余：`browser-runtime.ts` 新增 `isExecutionContextLostError`、
+  dialog 报错文案改写；`public-api-schema.ts` 新增 deprecated 标记与
+  snapshot subtree 的 locator root 说明；`help-runtime.ts`、
+  `skill-migration.ts`、`run.ts` 小改。SDK package version 仍 `0.1.0`，
+  port `package.json` 不变。e2e 用例：新增 `page-selector-compatibility`
+  等，subtree 用例扩展（46 → 59 assertions），task-space 用例覆盖
+  create/use 语义。
+
+Port 侧：
+- 六处 Linux 源码补丁全部重打（旧 worktree 与上游 `f35c165` 的全树 diff
+  核对，缺一不可——本轮第一遍漏打三处，教训见下）：
+  `page-ledger.ts` 的 `EGO_BROWSER_INSTANCE_ID` 优先分支（上游未变，逐
+  字重打）；`browser-runtime.ts` 的 `enableEgoAutomation()` masking 回
+  退 + 下载事件向 page root 分发（两处上下文未变，逐字重打）；
+  `clipboard.ts` 的 `beginLinuxClipboardTransaction`（Async Clipboard
+  API，`ClipboardTransactionOptions` 改为导出）+ `clipboard.test.mjs`
+  3 个新用例 + `driver/page-keyboard.ts` 的 `paste()` 在
+  `platform === "linux"` 时经该 transaction（上游三文件均未变，整文件
+  复制）；`page-model.ts` 的 waitForURL / waitForEvent / #waitForDownload
+  arm 保护（async→IIFE + 静默 catch）与 `withTemporaryClipboardText`
+  的 options 透传（上游 page-model 改动大，五处按新行号重打，
+  typecheck 通过）。
+- 绑定层无需改动（`src/*.js`、launcher、`package.json` 均无对新 API 的
+  引用；`taskSpace` deprecated 但保留，port 不用它）。
+- `vendor/ego-browser/` 从新 worktree 构建全量同步（dist + skill-body +
+  README.md + package.json）；staging `sdk/` 由 dist/out 实物化，与
+  worktree 产物逐字节一致；旧的 `sdk/out` 嵌套重复目录本次不再生成
+  （远端 linux.20 树里 22 个 `sdk/out/*` 条目将被清理，无任何代码引用
+  它）。
+
+### 验证经过：第一遍全量 90/92，两处失败均已查明并修复
+
+- 第一遍全量（`2026-12-09-linux21-e2e-full.log`，296.9s）：**90/92**，
+  1498 assertions。失败两例：
+  1. `Page keyboard interface`——`page.keyboard.paste` 报 "requires
+     macOS or Windows clipboard support"。根因：本轮第一遍同步时只重打
+     了 page-ledger 与 browser-runtime 两处补丁，漏了 linux.18 的
+     clipboard/paste 补丁（clipboard.ts、page-keyboard.ts、
+     clipboard.test.mjs）与 page-model.ts 的 arm 保护。**教训：每次同步
+     必须先拿旧 worktree 与旧上游基线的全树 diff 列出全部补丁文件再逐
+     项重打，不能凭记忆。**
+  2. `Page action popup receipts`——"four fills and a select complete
+     without fixed settle delays (377ms)"，用例要求 4 fills + 1 select
+     在 250ms 内完成；377ms 是满载下的计时抖动（12-06 全量也出现过同
+     类单轮抖动，单跑即过）。
+- 补丁补齐后重建 + 单测：`npm test` 754 例、753 通过，唯一失败仍是已
+  知沙盒 DNS 拦截（`src/real-browser-fixture.test.mjs`，与 linux.20
+  相同；`hidden_files/npm-test-2026-12-09-linux21b.log`）。新增的 3
+  个 clipboard 单元测试全部通过。
+- 两例单跑（`2026-12-09-linux21-e2e-rerun2.log`）：popup receipts PASS
+  （5.0s，9 assertions）、keyboard interface PASS（2.8s，38
+  assertions，paste 已通）。
+- 第二遍全量（`2026-12-09-linux21-e2e-full2.log`，263.9s）：**92/92
+  （100%），1513 assertions，EXIT:0**。
+- 快照门禁（`e2e-snapshot-2026-12-09-linux21.log`）：15 case 全过、共
+  302 assertions（含 environment initialization 前置 24 + observation
+  helpers 51 + subtree 59——上游 subtree 用例扩展所致），与 linux.20
+  的 289 相比只多 subtree 的 13。
+- e2e-3r：PASS（`hidden_files/2026-12-09-linux21-e2e-3r.log`，状态行
+  `[519 "e2e-final-r3" closed]`）。
+- VERSION → `0.6.0.16-linux.21`；README 版本映射行已更新；上游 clone
+  仍在 e24865d 且干净。

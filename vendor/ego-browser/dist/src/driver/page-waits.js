@@ -1,11 +1,12 @@
 import {
   isCdpRequestTimeoutError,
+  isExecutionContextLostError,
   isFrameLifecycleError,
   isSessionLostError
 } from "../browser-runtime.js";
 import {
   ElementResolutionError,
-  resolveElementObjectId
+  inspectSelectorState
 } from "../element-resolver.js";
 const SELECTOR_POLL_INTERVAL_MS = 100;
 const FRAME_DISCOVERY_REFRESH_INTERVAL_MS = 500;
@@ -26,6 +27,8 @@ class PageNavigationTimeoutError extends Error {
   readyState;
   waitUntil;
   timeoutMs;
+  navigateSent;
+  timings;
   constructor(message, details) {
     super(message);
     this.name = "PageNavigationTimeoutError";
@@ -35,12 +38,13 @@ class PageNavigationTimeoutError extends Error {
     this.readyState = details.readyState;
     this.waitUntil = details.waitUntil;
     this.timeoutMs = details.timeoutMs;
+    this.navigateSent = details.navigateSent;
+    this.timings = details.timings;
   }
 }
 const STOP_PENDING_NAVIGATION_TIMEOUT_MS = 1e3;
 const PREVIOUS_DOCUMENT_PROBE_TIMEOUT_MS = 500;
 const NAVIGATION_DEADLINE_PROBE_TIMEOUT_MS = 250;
-const VISIBILITY_FUNCTION = "function(){if(typeof this.checkVisibility==='function')return this.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});const s=getComputedStyle(this);const r=this.getBoundingClientRect();return s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0'&&r.width>0&&r.height>0;}";
 async function waitForSelectorInPage(services, sessionId, refMap, selector, options = {}, getIframeSessions) {
   if (typeof selector !== "string" || selector.length === 0) {
     throw new TypeError(
@@ -49,12 +53,12 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
   }
   const timeoutMs = options.timeout ?? 1e4;
   const state = options.state ?? "visible";
+  const checkVisibility = state === "visible" || state === "hidden";
   const deadline = services.now() + timeoutMs;
   let iframeSessions;
   let refreshFrames = false;
   let nextDiscoveryAt = 0;
   while (true) {
-    let resolved;
     try {
       if (!iframeSessions || refreshFrames && services.now() >= nextDiscoveryAt) {
         iframeSessions = await getIframeSessions(
@@ -63,28 +67,19 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
         nextDiscoveryAt = services.now() + FRAME_DISCOVERY_REFRESH_INTERVAL_MS;
         refreshFrames = false;
       }
-      resolved = await resolveElementObjectId(
+      const observed = await inspectSelectorState(
         cdpAdapter(services),
         sessionId,
         refMap,
         selector,
-        iframeSessions
+        iframeSessions,
+        { checkVisibility }
       );
-      if (state === "attached") return true;
-      if (state !== "detached") {
-        const response = await services.cdp(
-          "Runtime.callFunctionOn",
-          {
-            functionDeclaration: VISIBILITY_FUNCTION,
-            objectId: resolved.objectId,
-            returnByValue: true,
-            awaitPromise: false
-          },
-          resolved.sessionId
-        );
-        const visible = response?.result?.value === true;
-        if (state === "visible" ? visible : !visible) return true;
-      }
+      if (state === "attached" && observed.matched > 0) return true;
+      if (state === "detached" && observed.matched === 0) return true;
+      if (state === "visible" && observed.visible > 0) return true;
+      if (state === "hidden" && observed.visible === 0) return true;
+      refreshFrames = true;
     } catch (error) {
       if (isCdpRequestTimeoutError(error) && deadline - services.now() <= 0) {
         break;
@@ -99,15 +94,6 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
         refreshFrames = true;
         nextDiscoveryAt = 0;
       }
-    } finally {
-      if (resolved?.objectId) {
-        await services.cdp(
-          "Runtime.releaseObject",
-          { objectId: resolved.objectId },
-          resolved.sessionId
-        ).catch(() => {
-        });
-      }
     }
     const remaining = deadline - services.now();
     if (remaining <= 0) break;
@@ -118,7 +104,7 @@ async function waitForSelectorInPage(services, sessionId, refMap, selector, opti
   );
 }
 function isRetryableSelectorWaitError(error, pageSessionId) {
-  if (isTransientElementError(error) || isTransientNavigationContextError(error))
+  if (isTransientElementError(error) || isExecutionContextLostError(error))
     return true;
   return isSessionLostError(error) && typeof error.sessionId === "string" && error.sessionId !== pageSessionId;
 }
@@ -140,7 +126,7 @@ async function waitForURLInPage(services, sessionId, expected, options = {}, hoo
     } catch (error) {
       if (isRuntimeEvaluateTimeout(error)) {
         if (services.now() >= deadline) break;
-      } else if (!isTransientNavigationContextError(error)) {
+      } else if (!isExecutionContextLostError(error)) {
         throw error;
       }
     }
@@ -292,9 +278,13 @@ function invalidURLGlobError(glob, reason) {
 }
 async function navigateInPage(services, sessionId, url, options) {
   const { timeoutMs, waitUntil, referer } = options;
-  const deadline = options.deadline ?? services.now() + timeoutMs;
+  const enteredAt = services.now();
+  const startedAt = options.startedAt ?? (options.deadline !== void 0 ? options.deadline - timeoutMs : enteredAt);
+  const deadline = options.deadline ?? startedAt + timeoutMs;
   let committed = false;
   let navigateSent = false;
+  let navigateSentAt;
+  let committedAt;
   let previousFrame = {};
   let navigation = {};
   try {
@@ -319,6 +309,7 @@ async function navigateInPage(services, sessionId, url, options) {
       waitUntil
     );
     navigateSent = true;
+    navigateSentAt = services.now();
     const response = await services.cdp(
       "Page.navigate",
       {
@@ -344,6 +335,7 @@ async function navigateInPage(services, sessionId, url, options) {
       waitUntil
     );
     committed = true;
+    committedAt = services.now();
     if (waitUntil === "commit") return;
     await waitForLoadStateInPage(services, sessionId, waitUntil, {
       timeout: navigationTimeRemaining(
@@ -355,14 +347,18 @@ async function navigateInPage(services, sessionId, url, options) {
     });
   } catch (error) {
     if (services.now() >= deadline || isLoadStateTimeout(error)) {
+      const failedAt = services.now();
       let probe = committed ? "committed" : "not-committed";
+      let probedFrame;
       if (!committed && navigateSent) {
-        probe = await probeNavigation(
+        const result = await probeNavigation(
           services,
           sessionId,
           navigation,
           previousFrame
         );
+        probe = result.outcome;
+        probedFrame = result.frame;
       }
       let stopped = false;
       if (probe === "unresponsive") {
@@ -377,12 +373,23 @@ async function navigateInPage(services, sessionId, url, options) {
       }
       committed = probe === "committed";
       const state = committed ? await currentDocumentState(services, sessionId) : {};
+      const timings = computeNavigationTimings({
+        startedAt,
+        enteredAt,
+        navigateSentAt,
+        committedAt,
+        committed,
+        failedAt
+      });
       throw navigationTimeout(timeoutMs, waitUntil, {
         committed,
         ...state,
         stopped,
         pending: probe === "unresponsive",
-        requestedUrl: url
+        navigateSent,
+        requestedUrl: url,
+        previousUrl: probedFrame?.url || previousFrame.url,
+        timings
       });
     }
     throw error;
@@ -405,10 +412,15 @@ async function probeNavigation(services, sessionId, navigation, previousFrame) {
       NAVIGATION_DEADLINE_PROBE_TIMEOUT_MS
     );
   } catch (error) {
-    if (isCdpTimeout(error, "Page.getFrameTree")) return "unresponsive";
-    return "not-committed";
+    if (isCdpTimeout(error, "Page.getFrameTree")) {
+      return { outcome: "unresponsive" };
+    }
+    return { outcome: "not-committed" };
   }
-  return frameShowsNavigation(frame, navigation, previousFrame) ? "committed" : "not-committed";
+  return {
+    outcome: frameShowsNavigation(frame, navigation, previousFrame) ? "committed" : "not-committed",
+    frame
+  };
 }
 async function mainFrameIfResponsive(services, sessionId, timeoutMs) {
   try {
@@ -484,7 +496,7 @@ async function reloadInPage(services, sessionId, options) {
     });
   } catch (error) {
     if (services.now() >= deadline || isLoadStateTimeout(error)) {
-      const pending = !committed && reloadSent && await probeNavigation(services, sessionId, {}, previousFrame) === "unresponsive";
+      const pending = !committed && reloadSent && (await probeNavigation(services, sessionId, {}, previousFrame)).outcome === "unresponsive";
       throw reloadTimeout(
         timeoutMs,
         waitUntil,
@@ -582,38 +594,95 @@ function navigationTimeRemaining(services, deadline, timeoutMs, waitUntil) {
   if (remaining <= 0) throw navigationTimeout(timeoutMs, waitUntil);
   return remaining;
 }
+function computeNavigationTimings(input) {
+  const queueMs = Math.max(0, Math.round(input.enteredAt - input.startedAt));
+  if (input.navigateSentAt === void 0) {
+    return {
+      setupMs: Math.max(0, Math.round(input.failedAt - input.startedAt)),
+      queueMs
+    };
+  }
+  const setupMs = Math.max(
+    0,
+    Math.round(input.navigateSentAt - input.startedAt)
+  );
+  if (!input.committed) {
+    return {
+      setupMs,
+      queueMs,
+      commitMs: Math.max(0, Math.round(input.failedAt - input.navigateSentAt))
+    };
+  }
+  if (input.committedAt !== void 0) {
+    return {
+      setupMs,
+      queueMs,
+      commitMs: Math.max(
+        0,
+        Math.round(input.committedAt - input.navigateSentAt)
+      ),
+      loadMs: Math.max(0, Math.round(input.failedAt - input.committedAt))
+    };
+  }
+  return {
+    setupMs,
+    queueMs,
+    commitMs: Math.max(0, Math.round(input.failedAt - input.navigateSentAt))
+  };
+}
+function formatNavigationTimings(waitUntil, timings) {
+  if (!timings) return "";
+  const setup = timings.queueMs > 0 && timings.queueMs < timings.setupMs ? `setup ${timings.setupMs}ms (lock/session ${timings.queueMs}ms)` : `setup ${timings.setupMs}ms`;
+  const parts = [setup];
+  if (timings.commitMs !== void 0)
+    parts.push(`commit ${timings.commitMs}ms`);
+  if (timings.loadMs !== void 0)
+    parts.push(`${waitUntil} ${timings.loadMs}ms`);
+  return ` [timing: ${parts.join(", ")}]`;
+}
 function navigationTimeout(timeoutMs, waitUntil, details = {}) {
   const committed = details.committed === true;
   const stopped = details.stopped === true;
   let state = "";
   if (committed) {
     const where = `${details.url ? ` at ${JSON.stringify(details.url)}` : ""}${details.readyState ? ` with document.readyState=${JSON.stringify(details.readyState)}` : ""}`;
-    state = stopped ? `; navigation committed${where}, but its loading was stopped at the deadline. Call page.reload({ timeout }) if the rest of the document is required.` : `; navigation committed${where}. ${navigationTimeoutNextStep(waitUntil)}`;
+    state = stopped ? `; navigation committed${where}, but its loading was stopped at the deadline. Call page.reload({ timeout }) if the rest of the document is required.` : `; navigation committed${where}. ${navigationTimeoutNextStep(waitUntil, details.readyState)}`;
   } else if (stopped || details.pending) {
     state = pendingNavigationNote(
       `the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""}`,
       stopped ? "stopped" : "unresponsive",
       "page.goto(url, { timeout })"
     );
+  } else if (details.navigateSent === false) {
+    state = `; the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""} was never sent before the deadline \u2014 task-space concurrency or session setup used the timeout; reduce concurrency or increase timeout.`;
+  } else if (details.navigateSent === true) {
+    const showing = details.previousUrl ? `the Page still shows ${JSON.stringify(details.previousUrl)}` : "the Page still shows its previous document";
+    state = `; the navigation${details.requestedUrl ? ` to ${JSON.stringify(details.requestedUrl)}` : ""} did not commit (${showing}). Retry page.goto(url, { timeout }) with a longer timeout.`;
   }
+  const timingNote = formatNavigationTimings(waitUntil, details.timings);
   return new PageNavigationTimeoutError(
-    `page.goto timed out after ${timeoutMs}ms waiting for ${waitUntil}${state}`,
+    `page.goto timed out after ${timeoutMs}ms waiting for ${waitUntil}${state}${timingNote}`,
     {
       committed,
       stopped,
       url: details.url,
       readyState: details.readyState,
       waitUntil,
-      timeoutMs
+      timeoutMs,
+      navigateSent: details.navigateSent,
+      timings: details.timings
     }
   );
 }
-function navigationTimeoutNextStep(waitUntil) {
+function navigationTimeoutNextStep(waitUntil, readyState) {
   if (waitUntil === "commit") {
     return "Continue on this Page; the requested document has committed.";
   }
   if (waitUntil === "networkidle") {
     return 'Continue when the needed DOM state is observable, or call page.waitForLoadState("networkidle") if network quiescence is required.';
+  }
+  if (waitUntil === "load" && (readyState === "interactive" || readyState === "complete")) {
+    return 'Continue on this Page\u2014the DOM is already readable with page.snapshot() or page.evaluate() (do not call page.goto() again); call page.waitForLoadState("load") only if subresources must finish loading.';
   }
   return `Continue on this Page; call page.waitForLoadState(${JSON.stringify(waitUntil)}) if that lifecycle state is still required.`;
 }
@@ -679,7 +748,7 @@ async function waitForDocumentReadyState(services, sessionId, state, timeoutMs) 
         Math.min(1e3, remaining)
       );
     } catch (error) {
-      if (!isRuntimeEvaluateTimeout(error) && !isTransientNavigationContextError(error)) {
+      if (!isRuntimeEvaluateTimeout(error) && !isExecutionContextLostError(error)) {
         throw error;
       }
       if (services.now() >= deadline) break;
@@ -701,10 +770,6 @@ function isRuntimeEvaluateTimeout(error) {
 }
 function isCdpTimeout(error, method) {
   return error instanceof Error && error.message.includes(`CDP request timed out: ${method}`);
-}
-function isTransientNavigationContextError(error) {
-  if (!(error instanceof Error)) return false;
-  return error.message.includes("Execution context was destroyed") || error.message.includes("Cannot find context with specified id") || error.message.includes("Inspected target navigated");
 }
 async function waitForNetworkIdle(services, sessionId, timeoutMs, idleMs) {
   const deadline = services.now() + timeoutMs;

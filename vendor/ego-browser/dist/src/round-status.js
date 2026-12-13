@@ -87,7 +87,7 @@ function formatRoundStatus(notices) {
       const tags = pageTags(page, notice);
       return `${page.label} ${JSON.stringify(page.title)}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
     });
-    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}`;
+    return `${pages.length > 0 ? `${head}: ${pages.join(", ")}` : head}${reuseHint(status)}${keptHint(status)}`;
   });
   return {
     line: `[${parts.join("; ")}]
@@ -108,7 +108,14 @@ function reuseHint(status) {
   const own = (status.pages ?? []).filter((page) => page.createdInTask);
   if (own.length < REUSE_HINT_PAGE_COUNT) return "";
   const labels = own.map((page) => page.label).join(", ");
-  return ` | you opened ${own.length} Pages (${labels}); to save memory, consider reusing one you no longer need with goto()`;
+  return ` | you opened ${own.length} Pages (${labels}); to save RAM, consider reusing ones you have already used with goto() or closing them with page.close()`;
+}
+function keptHint(status) {
+  if (status.state !== "finished" || status.createdByUser) return "";
+  const kept = (status.pages ?? []).filter((page) => page.openedBy === "agent");
+  if (kept.length === 0) return "";
+  const labels = kept.map((page) => page.label).join(", ");
+  return ` | kept ${labels} for the user; when the user is done with ${kept.length === 1 ? "it" : "them"}, claim the space and call finish({ keep: [] })`;
 }
 function pageTags(page, notice) {
   const tags = [];

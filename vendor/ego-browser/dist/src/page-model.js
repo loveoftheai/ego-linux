@@ -13,6 +13,7 @@ import {
   isPageUnresponsiveError,
   PageUnresponsiveError,
   isBrowserRuntime,
+  isExecutionContextLostError,
   isPageDialogOpenedError,
   isSessionLostError,
   networkActivity,
@@ -24,7 +25,9 @@ import {
   subscribePageEvents
 } from "./browser-runtime.js";
 import { assertNoSessionIdInParams, runtimeValue } from "./cdp-eval.js";
-import { withTemporaryClipboardText } from "./clipboard.js";
+import {
+  withTemporaryClipboardText
+} from "./clipboard.js";
 import {
   captureScreenshotForSession,
   snapshotRaw
@@ -54,6 +57,7 @@ import {
   PageKeyboardController
 } from "./driver/page-keyboard.js";
 import {
+  PageNavigationTimeoutError,
   isTransientElementError,
   navigateInPage,
   reloadInPage,
@@ -61,7 +65,10 @@ import {
   waitForSelectorInPage,
   waitForURLInPage
 } from "./driver/page-waits.js";
-import { ElementResolutionError } from "./element-resolver.js";
+import {
+  ElementResolutionError,
+  resolveElementBackendNode
+} from "./element-resolver.js";
 import { invokeEgo, probeAgentControl } from "./ego-errors.js";
 import {
   withPage as defaultWithPage,
@@ -110,6 +117,9 @@ function isRetryableElementStateError(error) {
 function isRetryableResolutionError(error, pageSessionId) {
   if (isTransientElementError(error)) {
     return !error.message.startsWith("Unknown ref:");
+  }
+  if (isExecutionContextLostError(error)) {
+    return true;
   }
   return isSessionLostError(error) && typeof error.sessionId === "string" && error.sessionId !== pageSessionId;
 }
@@ -557,7 +567,8 @@ const baseDefaultServices = {
   },
   get platform() {
     return state.platform;
-  }
+  },
+  hostNavigationTimeouts: /* @__PURE__ */ new Map()
 };
 function createTaskSpaceHandle(descriptor, overrides = {}) {
   if (!descriptor || !Number.isInteger(descriptor.id)) {
@@ -902,7 +913,11 @@ class TaskSpace {
       const kept = readyRoundStatus(ledger, tabs).pages.filter(
         (page) => !closedManagedLabelSet.has(page.label)
       );
-      recordRoundSpaceStatus(this.id, { state: "finished", pages: kept });
+      recordRoundSpaceStatus(this.id, {
+        state: "finished",
+        pages: kept,
+        createdByUser: this.createdBy === "user"
+      });
       await this.#discardTerminalState({ retain: true });
       return {
         spaceId: this.spaceId,
@@ -969,6 +984,10 @@ class TaskSpace {
     }
     this.#stopBackgroundPageDiscovery();
     clearSpacePageNotices(this.spaceId);
+    clearSpaceHostNavigationTimeouts(
+      this.#services.hostNavigationTimeouts,
+      this.spaceId
+    );
   }
   /**
    * Explain an unknown Page label in task-lifecycle terms: the same ledger miss
@@ -1404,21 +1423,45 @@ class Page {
     validatePublicApiOptions("Page.goto", options);
     const timeoutMs = options.timeout ?? 15e3;
     const waitUntil = options.waitUntil ?? "load";
+    const startedAt = this.#services.now();
     const page = await this.#resolve();
-    const deadline = this.#services.now() + timeoutMs;
-    const { receipt } = await this.#runActionBoundary(
-      page,
-      async (sessionId) => {
-        await navigateInPage(this.#services, sessionId, url, {
-          referer: options.referer,
-          timeoutMs,
-          waitUntil,
-          deadline
-        });
-      },
-      { inputAction: false, sessionTimeoutMs: timeoutMs }
-    );
-    return receipt;
+    const deadline = startedAt + timeoutMs;
+    const host = navigationTimeoutHost(url);
+    try {
+      const { receipt } = await this.#runActionBoundary(
+        page,
+        async (sessionId) => {
+          await navigateInPage(this.#services, sessionId, url, {
+            referer: options.referer,
+            timeoutMs,
+            waitUntil,
+            deadline,
+            startedAt
+          });
+        },
+        { inputAction: false, sessionTimeoutMs: timeoutMs }
+      );
+      if (host) {
+        clearHostNavigationTimeout(
+          this.#services.hostNavigationTimeouts,
+          this.spaceId,
+          host
+        );
+      }
+      return receipt;
+    } catch (error) {
+      if (host && error instanceof PageNavigationTimeoutError && error.navigateSent !== false) {
+        const count = recordHostNavigationTimeout(
+          this.#services.hostNavigationTimeouts,
+          this.spaceId,
+          host
+        );
+        if (count >= REPEATED_HOST_TIMEOUT_THRESHOLD) {
+          error.message += ` ${host} has timed out ${count} times in a row; try another source or report the site as unavailable instead of retrying.`;
+        }
+      }
+      throw error;
+    }
   }
   async reload(options = {}) {
     validatePublicApiOptions("Page.reload", options);
@@ -1444,7 +1487,7 @@ class Page {
     const rootRefId = options.scope === "subtree" && options.root !== void 0 ? parseRef(options.root) : void 0;
     if (options.scope === "subtree" && options.root === void 0) {
       throw pageSnapshotOptionsError(
-        "page.snapshot subtree scope requires root to be a snapshot ref such as @21"
+        "page.snapshot subtree scope requires root to be a snapshot ref such as @21 or a unique locator"
       );
     }
     if (options.scope !== "subtree" && options.root !== void 0) {
@@ -1452,9 +1495,9 @@ class Page {
         "page.snapshot root is only supported when scope is subtree"
       );
     }
-    if (options.root !== void 0 && !rootRefId) {
+    if (options.root !== void 0 && options.root.trim().length === 0) {
       throw pageSnapshotOptionsError(
-        "page.snapshot root must be a snapshot ref such as @21"
+        "page.snapshot root must be a non-empty snapshot ref or locator"
       );
     }
     const page = await this.#resolve();
@@ -1487,7 +1530,24 @@ class Page {
       }
       const { root: _root, ...snapshotOptions } = options;
       const snapshotScope = options.scope ?? "only_within_viewport";
+      const resolveLocatorRoot = async () => {
+        const iframeSessions = await this.#frameSessions(page);
+        const resolved = await resolveElementBackendNode(
+          {
+            sendRaw: (method, params = {}, targetSessionId) => this.#services.cdp(method, params, targetSessionId)
+          },
+          sessionId,
+          options.root,
+          iframeSessions
+        );
+        root = resolved.backendNodeId;
+        rootFrameId = resolved.frameId && resolved.frameId !== page.targetId ? resolved.frameId : void 0;
+        rootContext = resolved.frameId ? { frameId: resolved.frameId, frameProvenance: "frame" } : { frameProvenance: "page" };
+      };
       const capture = async () => {
+        if (!rootRefId && options.root !== void 0) {
+          await resolveLocatorRoot();
+        }
         const result2 = await this.#services.snapshot({
           ...snapshotOptions,
           ...root === void 0 ? {} : { root },
@@ -1522,7 +1582,8 @@ class Page {
             );
           }
         }
-        const changed = (result?.refs || []).some((ref) => {
+        const rootChanged = !rootRefId && options.root !== void 0 && (!pageRefDocumentId(rootContext ?? {}, documents) || pageRefDocumentId(rootContext ?? {}, documents) !== pageRefDocumentId(rootContext ?? {}, beforeDocuments));
+        const changed = rootChanged || (result?.refs || []).some((ref) => {
           const documentId = pageRefDocumentId(ref, documents);
           return !documentId || documentId !== pageRefDocumentId(ref, beforeDocuments);
         });
@@ -1585,15 +1646,20 @@ ${overflow}`;
   async url() {
     return this.#evaluate("location.href", false);
   }
-  async waitForURL(expected, options = {}) {
-    validatePublicApiOptions("Page.waitForURL", options);
-    const page = await this.#resolve();
-    return this.#sharedPage(
-      page,
-      ({ sessionId }) => waitForURLInPage(this.#services, sessionId, expected, options, {
-        interrupt: (lastUrl, matches) => matchingPopupWaitError(this.spaceId, this.label, lastUrl, matches)
-      })
-    );
+  waitForURL(expected, options = {}) {
+    const pending = (async () => {
+      validatePublicApiOptions("Page.waitForURL", options);
+      const page = await this.#resolve();
+      return this.#sharedPage(
+        page,
+        ({ sessionId }) => waitForURLInPage(this.#services, sessionId, expected, options, {
+          interrupt: (lastUrl, matches) => matchingPopupWaitError(this.spaceId, this.label, lastUrl, matches)
+        })
+      );
+    })();
+    pending.catch(() => {
+    });
+    return pending;
   }
   /** Wait for the next popup or download started by this Page. */
   waitForEvent(event, options = {}) {
@@ -1605,7 +1671,7 @@ ${overflow}`;
     validatePublicApiOptions("Page.waitForEvent", options);
     const timeoutMs = options.timeout ?? 1e4;
     if (event === "download") return this.#waitForDownload(timeoutMs);
-    return new Promise((resolve, reject) => {
+    const pending = new Promise((resolve, reject) => {
       let settled = false;
       let timer;
       const finish = (operation) => {
@@ -1638,6 +1704,9 @@ ${overflow}`;
         void this.#resolve().catch((error) => finish(() => reject(error)));
       }
     });
+    pending.catch(() => {
+    });
+    return pending;
   }
   #waitForDownload(timeoutMs) {
     if (this.#pendingDownload || this.#activeDownload) {
@@ -1661,7 +1730,7 @@ ${overflow}`;
       })()
     };
     this.#pendingDownload = pending;
-    return (async () => {
+    const waited = (async () => {
       let armed;
       try {
         armed = await pending.arm;
@@ -1684,6 +1753,9 @@ ${overflow}`;
         }
       }
     })();
+    waited.catch(() => {
+    });
+    return waited;
   }
   /** Wait without activating this Page or occupying the native operation gate. */
   async waitForTimeout(timeout) {
@@ -2726,7 +2798,7 @@ ${overflow}`;
     }
     const recovered = error.sessionId ? await this.#stopPendingNavigation(error.sessionId) : "unknown";
     if (recovered === "hung") {
-      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung. Continue on a new Page from task.newPage(), or close this Page and open it again.`;
+      described.message = `${head}, and still did not answer after Page.stopLoading, so its renderer is probably hung or blocked by an open JavaScript dialog. If a dialog may be open from an earlier step, call page.acceptDialog() or page.dismissDialog(); otherwise continue on a new Page from task.newPage(), or close this Page and open it again.`;
     } else if (recovered === "unknown") {
       described.message = `${head}. Chromium suspends every renderer command while a main-frame navigation has started but not committed, and a hung renderer behaves the same way. Retry once the pending navigation commits, call page.goto(url, { timeout }) with a longer timeout, stop the pending navigation with page.cdp("Page.stopLoading"), or continue on a new Page from task.newPage().`;
     } else {
@@ -3008,8 +3080,7 @@ function waitForFunctionTimeoutError(spaceId, pageLabel, timeoutMs, lastUrl, las
   );
 }
 function isRetryablePageEvaluationError(error) {
-  if (!(error instanceof Error)) return false;
-  return error.message.includes("Execution context was destroyed") || error.message.includes("Cannot find context with specified id") || error.message.includes("Inspected target navigated");
+  return isExecutionContextLostError(error);
 }
 function isRuntimeEvaluateTransportTimeout(error) {
   return isCdpRequestTimeoutError(error) && error.method === "Runtime.evaluate" || error instanceof Error && error.message.includes("CDP request timed out: Runtime.evaluate");
@@ -3257,13 +3328,17 @@ async function fetchInPage({
       return { fetchError: `page.fetch timed out after ${timeoutMs}ms` };
     }
     let requestUrl = url;
+    let crossOrigin = false;
     try {
-      requestUrl = new URL(url, window.location.href).href;
+      const resolved = new URL(url, window.location.href);
+      requestUrl = resolved.href;
+      crossOrigin = resolved.origin !== window.location.origin;
     } catch {
     }
     const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    const hint = crossOrigin ? ". Navigate to that origin first or open the URL with page.goto() instead." : "";
     return {
-      fetchError: `page.fetch uses window.fetch and obeys browser CORS. Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}`
+      fetchError: `page.fetch uses window.fetch and obeys browser CORS. Request ${JSON.stringify(requestUrl)} from ${JSON.stringify(window.location.origin)} failed: ${detail}${hint}`
     };
   } finally {
     window.clearTimeout(timer);
@@ -3439,6 +3514,41 @@ function compactPageTitle(value) {
 function configuredPageBudget() {
   const configured = Number(process.env.EGO_BROWSER_PAGE_BUDGET || 8);
   return Number.isInteger(configured) && configured > 0 ? configured : 8;
+}
+const REPEATED_HOST_TIMEOUT_THRESHOLD = 2;
+const MAX_HOST_TIMEOUT_ENTRIES = 200;
+function navigationTimeoutHost(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return void 0;
+    }
+    return parsed.host.toLowerCase() || void 0;
+  } catch {
+    return void 0;
+  }
+}
+function recordHostNavigationTimeout(tracker, spaceId, host) {
+  if (!tracker) return 0;
+  const key = `${spaceId}\0${host}`;
+  const count = (tracker.get(key) ?? 0) + 1;
+  tracker.delete(key);
+  if (tracker.size >= MAX_HOST_TIMEOUT_ENTRIES) {
+    const oldest = tracker.keys().next().value;
+    if (oldest !== void 0) tracker.delete(oldest);
+  }
+  tracker.set(key, count);
+  return count;
+}
+function clearHostNavigationTimeout(tracker, spaceId, host) {
+  tracker?.delete(`${spaceId}\0${host}`);
+}
+function clearSpaceHostNavigationTimeouts(tracker, spaceId) {
+  if (!tracker || tracker.size === 0) return;
+  const prefix = `${spaceId}\0`;
+  for (const key of tracker.keys()) {
+    if (key.startsWith(prefix)) tracker.delete(key);
+  }
 }
 export {
   PageEvaluationTimeoutError,
