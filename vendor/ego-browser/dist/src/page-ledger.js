@@ -1,5 +1,6 @@
 import {
   mkdir,
+  open,
   readFile,
   readdir,
   rm,
@@ -10,10 +11,17 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runtimeStateDir } from "./env.js";
 import {
+  checkedPageRefState,
   validatePageRefState
 } from "./page-ref-registry.js";
+function freezePageRefs(state) {
+  for (const ref of state.refs) Object.freeze(ref);
+  Object.freeze(state.refs);
+  return Object.freeze(state);
+}
 const DEFAULT_STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1e3;
 const MAX_WRITE_CONFLICTS = 8;
+const REF_CONFLICT = "Page refs changed during registration; take a new snapshot";
 const LEDGER_FILE_PATTERN = /^space-\d+(@[A-Za-z0-9_-]+)?(\.\d+)?\.json$/;
 const LOCKED_CODES = /* @__PURE__ */ new Set(["EPERM", "EACCES", "EBUSY"]);
 const LOCKED_READ_ATTEMPTS = 10;
@@ -42,6 +50,7 @@ class PageLedgerStore {
   #now;
   #remove;
   #read;
+  #snapshot;
   #sleep;
   #resolvedBrowserInstanceId;
   #cleanup;
@@ -51,16 +60,15 @@ class PageLedgerStore {
     this.#staleAfterMs = options.staleAfterMs === void 0 ? DEFAULT_STALE_AFTER_MS : options.staleAfterMs;
     this.#now = options.now || Date.now;
     this.#remove = options.remove || ((path) => rm(path, { force: true }));
-    this.#read = options.read || ((path) => readFile(path, "utf8"));
+    this.#read = options.read;
     this.#sleep = options.sleep || sleep;
     if (!Number.isFinite(this.#staleAfterMs) || this.#staleAfterMs < 0) {
       throw new TypeError("staleAfterMs must be a non-negative number");
     }
   }
-  async read(spaceId) {
+  async read(spaceId, mode) {
     assertSpaceId(spaceId);
-    const ledger = await this.#readCurrent(spaceId);
-    return cloneLedger(ledger);
+    return (await this.#load(spaceId, mode)).ledger;
   }
   /** Replace any stale state for a newly created space with its Agent-owned p1. */
   async initializeCreatedSpace(spaceId, targetId) {
@@ -88,6 +96,7 @@ class PageLedgerStore {
    */
   async discard(spaceId) {
     assertSpaceId(spaceId);
+    if (this.#snapshot?.ledger.spaceId === spaceId) this.#snapshot = void 0;
     const browserInstanceId = await this.#currentBrowserInstanceId();
     await this.#removeAll(await this.#listVersions(spaceId, browserInstanceId));
   }
@@ -107,9 +116,9 @@ class PageLedgerStore {
       ledger.userControlPending = true;
     });
   }
-  async getPage(spaceId, label) {
+  async getPage(spaceId, label, mode) {
     assertLabel(label);
-    const ledger = await this.read(spaceId);
+    const ledger = await this.read(spaceId, mode);
     const entry = ledger.pages[label];
     if (entry) return { label, ...entry };
     if (ledger.releasedLabels.includes(label)) {
@@ -145,13 +154,23 @@ class PageLedgerStore {
     });
     return added;
   }
-  async setPageRefs(spaceId, label, refs) {
+  /** A guarded write takes ownership of the registry's detached export. */
+  async setPageRefs(spaceId, label, refs, expected) {
     assertLabel(label);
-    await this.#update(spaceId, (ledger) => {
-      const page = ledger.pages[label];
-      if (!page) throw new Error(`page label not found: ${label}`);
-      page.refs = validatePageRefState(refs);
-    });
+    const next = expected ? freezePageRefs(checkedPageRefState(refs)) : validatePageRefState(refs);
+    await this.#update(
+      spaceId,
+      (ledger) => {
+        const page = ledger.pages[label];
+        if (!page) throw new Error(`page label not found: ${label}`);
+        if (expected && (expected.targetId !== page.targetId || expected.refs !== page.refs && JSON.stringify(expected.refs) !== JSON.stringify(page.refs))) {
+          throw new Error(REF_CONFLICT);
+        }
+        ledger.pages[label] = { ...page, refs: next };
+      },
+      void 0,
+      expected ? "refs" : void 0
+    );
   }
   async closePage(spaceId, label) {
     assertLabel(label);
@@ -259,15 +278,19 @@ class PageLedgerStore {
       options.signal
     );
   }
-  async #update(spaceId, mutate, signal) {
+  async #update(spaceId, mutate, signal, mode) {
     assertSpaceId(spaceId);
     for (let conflicts = 0; ; conflicts++) {
-      const { ledger, files } = await this.#load(spaceId);
+      const { ledger: current, files } = await this.#load(
+        spaceId,
+        mode ?? "write"
+      );
+      const ledger = mode ? { ...current, pages: { ...current.pages } } : current;
       signal?.throwIfAborted();
       mutate(ledger);
       try {
         await this.#write(spaceId, ledger, files);
-        return cloneLedger(ledger);
+        return ledger;
       } catch (error) {
         if (!(error instanceof LedgerWriteConflict) || conflicts >= MAX_WRITE_CONFLICTS) {
           throw error;
@@ -275,19 +298,16 @@ class PageLedgerStore {
       }
     }
   }
-  async #readCurrent(spaceId) {
-    return (await this.#load(spaceId)).ledger;
-  }
   /**
    * The current ledger plus every version file it was chosen from. A version
    * held open by another process is retried with backoff, then reported.
    */
-  async #load(spaceId) {
+  async #load(spaceId, mode) {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.#loadOnce(spaceId);
+        return await this.#loadOnce(spaceId, mode);
       } catch (error) {
-        if (!(error instanceof LedgerLockedError) || attempt >= LOCKED_READ_ATTEMPTS) {
+        if (!(error instanceof LedgerLockedError || error instanceof LedgerWriteConflict) || attempt >= LOCKED_READ_ATTEMPTS) {
           throw error;
         }
         await this.#sleep(
@@ -296,24 +316,34 @@ class PageLedgerStore {
       }
     }
   }
-  async #loadOnce(spaceId) {
+  async #loadOnce(spaceId, mode) {
     const browserInstanceId = await this.#currentBrowserInstanceId();
     await this.#cleanupExpiredLedgers(browserInstanceId);
     const files = await this.#listVersions(spaceId, browserInstanceId);
     for (const file of files) {
-      const stored = await this.#readLedgerJson(file.path);
-      if (stored === void 0) continue;
-      return {
-        ledger: ownedLedger(stored, spaceId, file.path, browserInstanceId) || emptyLedger(spaceId, browserInstanceId),
-        files
-      };
+      const ledger2 = await this.#readLedger(
+        file.path,
+        spaceId,
+        browserInstanceId,
+        file.seq && mode && mode !== "write" ? "snapshot" : void 0
+      );
+      if (ledger2) return { ledger: ledger2, files };
+      if (mode === "refs") throw new Error(REF_CONFLICT);
+      if (mode === "write")
+        throw new LedgerWriteConflict(
+          `Cannot update page ledger while ${file.path} is missing or incomplete`
+        );
     }
     if (browserInstanceId === void 0 || files.length > 0) {
       return { ledger: emptyLedger(spaceId, browserInstanceId), files };
     }
     const legacyPath = this.#legacyPath(spaceId);
-    const legacy = await this.#readLedgerJson(legacyPath);
-    const ledger = legacy === void 0 ? void 0 : ownedLedger(legacy, spaceId, legacyPath, browserInstanceId);
+    const ledger = await this.#readLedger(
+      legacyPath,
+      spaceId,
+      browserInstanceId,
+      "legacy"
+    );
     if (!ledger) {
       return { ledger: emptyLedger(spaceId, browserInstanceId), files };
     }
@@ -348,7 +378,7 @@ class PageLedgerStore {
     const seq = (files[0]?.seq ?? 0) + 1;
     const path = `${this.#base(spaceId, await this.#currentBrowserInstanceId())}.${seq}.json`;
     try {
-      await writeFile(path, `${JSON.stringify(ledger, null, 2)}
+      await writeFile(path, `${JSON.stringify(ledger)}
 `, {
         encoding: "utf8",
         flag: "wx",
@@ -446,10 +476,31 @@ class PageLedgerStore {
    * exists but cannot be opened is reported instead, so a reader never
    * mistakes a locked current version for a missing one.
    */
-  async #readLedgerJson(path) {
+  async #readLedger(path, spaceId, browserInstanceId, mode) {
     let raw;
+    let version;
     try {
-      raw = await this.#read(path);
+      if (mode === "snapshot" && !this.#read) {
+        const file = await open(path, "r");
+        try {
+          const s = await file.stat({ bigint: true });
+          version = [
+            path,
+            s.dev,
+            s.ino,
+            s.birthtimeNs,
+            s.ctimeNs,
+            s.mtimeNs,
+            s.size
+          ].join(":");
+          if (this.#snapshot?.version === version) return this.#snapshot.ledger;
+          raw = await file.readFile("utf8");
+        } finally {
+          await file.close();
+        }
+      } else {
+        raw = await (this.#read ? this.#read(path) : readFile(path, "utf8"));
+      }
     } catch (error) {
       if (error?.code === "ENOENT") return void 0;
       if (LOCKED_CODES.has(error?.code)) {
@@ -457,11 +508,24 @@ class PageLedgerStore {
       }
       throw error;
     }
+    let stored;
     try {
-      return JSON.parse(raw);
+      stored = JSON.parse(raw);
     } catch {
       return void 0;
     }
+    const ledger = ownedLedger(stored, spaceId, path, browserInstanceId);
+    if (!ledger)
+      return mode === "legacy" ? void 0 : emptyLedger(spaceId, browserInstanceId);
+    if (version) {
+      for (const page of Object.values(ledger.pages)) {
+        if (page.refs) freezePageRefs(page.refs);
+        Object.freeze(page);
+      }
+      Object.values(ledger).forEach(Object.freeze);
+      this.#snapshot = { version, ledger: Object.freeze(ledger) };
+    }
+    return ledger;
   }
   #base(spaceId, browserInstanceId) {
     return join(
@@ -562,7 +626,7 @@ function validateLedger(value, expectedSpaceId, path) {
       targetId: page.targetId,
       openedBy: normalizePageOrigin(page.openedBy),
       ...page.createdInTask || legacyBudget && normalizePageOrigin(page.openedBy) === "agent" ? { createdInTask: true } : {},
-      ...page.refs === void 0 ? {} : { refs: validatePageRefState(page.refs) }
+      ...page.refs === void 0 ? {} : { refs: checkedPageRefState(page.refs) }
     };
   }
   const normalizedUnmanagedTargets = Object.fromEntries(
@@ -587,9 +651,6 @@ function validateLedger(value, expectedSpaceId, path) {
 }
 function normalizePageOrigin(value) {
   return value === "agent" ? "agent" : "unknown";
-}
-function cloneLedger(ledger) {
-  return structuredClone(ledger);
 }
 function assertSpaceId(spaceId) {
   if (!Number.isInteger(spaceId) || spaceId < 0) {

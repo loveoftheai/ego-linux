@@ -3,7 +3,7 @@
 // stock Chromium driven over CDP.
 //
 // Implemented per repo/docs/native-bindings-api.md:
-//   getBrowserVersion, listProfiles, createTaskSpace, listTaskSpaces,
+//   getBrowserVersion, getFeatures, listProfiles, createTaskSpace, listTaskSpaces,
 //   claimTaskSpace, useTaskSpace, closeTaskSpace, completeTaskSpace,
 //   handOffTaskSpace, takeOverTaskSpace, setAgentTaskState, createTab,
 //   listTabs, snapshot, animationHighlightMouseToPosition,
@@ -544,6 +544,17 @@ export class EgoBindings {
 
   async getBrowserVersion() {
     return { currentVersion: APP_VERSION, updateAvailable: isUpdateAvailable() };
+  }
+
+  /**
+   * Browser feature switches (docs/site-plugins.md). Site plugins are off
+   * by default, matching the original's chrome://flags switch; on Linux
+   * the switch is the EGO_ENABLE_SITE_PLUGINS=1 environment variable the
+   * launcher was started with.
+   */
+  async getFeatures() {
+    const value = process.env.EGO_ENABLE_SITE_PLUGINS;
+    return { sitePlugins: value === "1" || value === "true" };
   }
 
   async listProfiles(...args) {
@@ -1099,7 +1110,21 @@ export class EgoBindings {
         "EGO_TASK_SPACE_USER_IN_CONTROL",
       );
     }
-    const targetId = space.activeTargetId || space.targetIds[0];
+    // Page.snapshot pins the capture to its Page by targetId (protocol 2);
+    // the tab must belong to the selected task space.
+    let targetId = space.activeTargetId || space.targetIds[0];
+    if (options && options.targetId !== undefined) {
+      if (
+        typeof options.targetId !== "string" ||
+        !space.targetIds.includes(options.targetId)
+      ) {
+        throw egoError(
+          "Snapshot target does not belong to the current task space",
+          "EGO_WEB_CONTENTS_UNAVAILABLE",
+        );
+      }
+      targetId = options.targetId;
+    }
     if (!targetId) {
       throw egoError(
         "No web contents in the current task space",

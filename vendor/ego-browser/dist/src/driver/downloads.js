@@ -8,6 +8,7 @@ import {
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { runtimeStateDir } from "../env.js";
+import { onAmbientCleanup, runWithoutAbortSignal } from "../plugin-hooks.js";
 const WAITERS_DIRECTORY = "waiters";
 const STALE_WAITER_MS = 60 * 60 * 1e3;
 const WAITER_REFRESH_MS = 10 * 60 * 1e3;
@@ -51,7 +52,8 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
   const completion = new Promise((resolve) => {
     resolveCompletion = resolve;
   });
-  const restoreBehavior = async () => {
+  const restoreBehavior = () => runWithoutAbortSignal(restoreBehaviorNow);
+  const restoreBehaviorNow = async () => {
     const sessions = [...configuredSessions];
     configuredSessions.clear();
     if (!releaseSharedBehavior(token)) return;
@@ -80,16 +82,20 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
     ).catch(() => {
     });
   };
-  const finish = async (result) => {
-    if (settled) return;
+  let teardown;
+  const finish = (result) => {
+    if (settled) return teardown ?? Promise.resolve();
     settled = true;
     clearTimeout(timer);
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
     activeInterceptions.delete(disposeSynchronously);
-    await restoreBehavior();
-    activeDownloadTargets.delete(targetId);
-    resolveCompletion(result);
+    teardown = (async () => {
+      await restoreBehavior();
+      activeDownloadTargets.delete(targetId);
+      resolveCompletion(result);
+    })();
+    return teardown;
   };
   const checkForDownloadedFile = async () => {
     filePollTimer = void 0;
@@ -156,17 +162,23 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
     if (filePollTimer) clearTimeout(filePollTimer);
     unsubscribe();
     activeDownloadTargets.delete(targetId);
-    void restoreBehavior();
+    teardown = restoreBehavior();
+    void teardown.catch(() => {
+    });
     rejectEvent(new Error("download waiter was disposed"));
     resolveCompletion({ failure: "download waiter was disposed" });
   };
   activeInterceptions.add(disposeSynchronously);
+  const unregister = onAmbientCleanup(
+    () => interception.dispose(new Error("the site plugin was cancelled"))
+  );
+  void completion.then(unregister);
   const timer = setTimeout(() => {
     if (guid || disposed || settled) return;
     disposed = true;
     unsubscribe();
     activeInterceptions.delete(disposeSynchronously);
-    void (async () => {
+    teardown = (async () => {
       await restoreBehavior();
       activeDownloadTargets.delete(targetId);
       rejectEvent(
@@ -177,7 +189,7 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
       resolveCompletion({ failure: "download did not start" });
     })();
   }, timeoutMs);
-  return {
+  const interception = {
     async ready(sessionId) {
       if (disposed || settled) {
         throw new Error("download waiter is no longer active");
@@ -192,19 +204,23 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
       );
     },
     event,
-    async dispose(reason = new Error("download waiter was disposed")) {
-      if (disposed || settled) return;
+    dispose(reason = new Error("download waiter was disposed")) {
+      if (disposed || settled) return teardown ?? Promise.resolve();
       disposed = true;
       clearTimeout(timer);
       if (filePollTimer) clearTimeout(filePollTimer);
       unsubscribe();
       activeInterceptions.delete(disposeSynchronously);
-      await restoreBehavior();
-      activeDownloadTargets.delete(targetId);
-      rejectEvent(reason);
-      resolveCompletion({ failure: reason.message });
+      teardown = (async () => {
+        await restoreBehavior();
+        activeDownloadTargets.delete(targetId);
+        rejectEvent(reason);
+        resolveCompletion({ failure: reason.message });
+      })();
+      return teardown;
     }
   };
+  return interception;
 }
 class PageDownloadArtifact {
   url;

@@ -22,6 +22,7 @@ import {
   touchTaskSpaceForRound,
   rollbackCreatedTaskSpace
 } from "./page-model.js";
+import { installPluginRuntime, pluginHelpers } from "./plugins/api.js";
 import { NAME } from "./state.js";
 import { cdp as cdp2, js as js2 } from "./cdp-eval.js";
 import {
@@ -68,6 +69,13 @@ import {
 } from "./driver/waits.js";
 import { uploadFile } from "./driver/files.js";
 import { browserFetch as browserFetch2, serverFetch as serverFetch2 } from "./http.js";
+const {
+  plugins,
+  installPlugin,
+  updatePlugin,
+  removePlugin,
+  runPluginMaintenance
+} = pluginHelpers;
 async function listTaskSpaces() {
   const ego = globalThis.ego;
   if (!ego || typeof ego.listTaskSpaces !== "function") {
@@ -549,6 +557,7 @@ function helperContext(extra = {}, {
     handOffTaskSpace,
     takeOverTaskSpace,
     waitForAgentControl,
+    ...pluginHelpers,
     ...extra
   };
   return {
@@ -580,6 +589,7 @@ async function loadAgentHelpers() {
   }
   return out;
 }
+installPluginRuntime(() => helperContext());
 const __testing = { setOverrides, decodeUnserializableJsValue };
 export {
   INTERNAL_URL_PREFIXES,
@@ -607,6 +617,7 @@ export {
   helperContext,
   hover,
   iframeTarget,
+  installPlugin,
   js2 as js,
   listTabs,
   listTaskSpaces,
@@ -614,8 +625,11 @@ export {
   newTaskSpace,
   openOrReuseTab,
   pageInfo,
+  plugins,
   pressKey,
   profiles,
+  removePlugin,
+  runPluginMaintenance,
   scroll,
   scrollBy,
   scrollToBottomUntil,
@@ -628,6 +642,7 @@ export {
   takeOverTaskSpace,
   taskSpace,
   typeText,
+  updatePlugin,
   uploadFile,
   useOrCreateTaskSpace,
   useTaskSpace,

@@ -1,6 +1,16 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { browserEgo, ensureSession } from "./browser-runtime.js";
+import {
+  browserEgo,
+  ensureSession,
+  sessionAttachInProgress,
+  setGateSpaceProvider
+} from "./browser-runtime.js";
 import { invokeEgo } from "./ego-errors.js";
+import {
+  ambientAbortSignal,
+  runAsSharedWork,
+  throwIfAmbientAborted
+} from "./plugin-hooks.js";
 class NativeOperationGate {
   #services;
   #ownership = new AsyncLocalStorage();
@@ -41,10 +51,23 @@ class NativeOperationGate {
       throw new TypeError("withPage requires an operation function");
     }
     const inPage = async () => {
-      const sessionId = await this.#services.ensureSession(
-        page.targetId,
-        options.sessionTimeoutMs
-      );
+      let sessionId;
+      try {
+        sessionId = await this.#services.ensureSession(
+          page.targetId,
+          options.sessionTimeoutMs
+        );
+      } catch (error) {
+        if (ambientAbortSignal()?.aborted) {
+          const pending = this.#services.sessionAttachInProgress?.(
+            page.targetId
+          );
+          const lease = this.#ownership.getStore()?.lease;
+          if (pending && lease) this.#holdUntil(lease, pending);
+        }
+        throw error;
+      }
+      throwIfAmbientAborted();
       return operation({
         spaceId: page.spaceId,
         targetId: page.targetId,
@@ -60,6 +83,11 @@ class NativeOperationGate {
    * the lease. Nested callers must await same-space work in order; Promise.all
    * here would issue concurrent native requests on purpose.
    */
+  /** Space of the operation running now, if any. */
+  currentSpaceId() {
+    const ownership = this.#ownership.getStore();
+    return ownership?.active ? ownership.spaceId : void 0;
+  }
   #nested(spaceId) {
     const ownership = this.#ownership.getStore();
     if (!ownership?.active) return void 0;
@@ -73,15 +101,24 @@ class NativeOperationGate {
     return Promise.resolve();
   }
   async #runInSpace(spaceId, targetId, options, operation) {
+    const ambient = ambientAbortSignal();
+    const signal = ambient && options.signal ? AbortSignal.any([options.signal, ambient]) : ambient ?? options.signal;
     const lease = await this.#acquire(
       spaceId,
       options.mode ?? "exclusive",
       targetId,
-      options.signal
+      signal
     );
+    let releaseWhenSelected = false;
     try {
-      await lease.ready;
-      const acquired = { spaceId, active: true };
+      try {
+        await untilAmbientAbort(lease.ready);
+      } catch (error) {
+        if (ambientAbortSignal()?.aborted) releaseWhenSelected = true;
+        throw error;
+      }
+      throwIfAmbientAborted();
+      const acquired = { spaceId, active: true, lease };
       return await this.#ownership.run(acquired, async () => {
         try {
           return await operation();
@@ -90,7 +127,12 @@ class NativeOperationGate {
         }
       });
     } finally {
-      this.#release(lease, targetId);
+      if (releaseWhenSelected) {
+        const release = () => this.#release(lease, targetId);
+        lease.ready.then(release, release);
+      } else {
+        this.#release(lease, targetId);
+      }
     }
   }
   #acquire(spaceId, mode, targetId, signal) {
@@ -128,7 +170,7 @@ class NativeOperationGate {
   #join(spaceId, mode, targetId) {
     if (!this.#lease) {
       const ready = Promise.resolve().then(
-        () => this.#services.selectSpace(spaceId)
+        () => runAsSharedWork(() => this.#services.selectSpace(spaceId))
       );
       ready.catch(() => {
       });
@@ -140,6 +182,15 @@ class NativeOperationGate {
       lease.busyPages.set(targetId, (lease.busyPages.get(targetId) ?? 0) + 1);
     }
     return lease;
+  }
+  /**
+   * Keep `lease`, and so its selected space, until `work` settles. Other
+   * work in the same space still joins it as usual.
+   */
+  #holdUntil(lease, work) {
+    lease.holders += 1;
+    const release = () => this.#release(lease, void 0);
+    work.then(release, release);
   }
   #release(lease, targetId) {
     lease.holders -= 1;
@@ -176,8 +227,38 @@ const defaultGate = new NativeOperationGate({
     }
     await invokeEgo("withSpace", () => ego.useTaskSpace(spaceId));
   },
-  ensureSession
+  ensureSession,
+  sessionAttachInProgress
 });
+setGateSpaceProvider(() => defaultGate.currentSpaceId());
+function untilAmbientAbort(work) {
+  const signal = ambientAbortSignal();
+  const promise = Promise.resolve(work);
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {
+    });
+    return Promise.reject(signal.reason);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {
+      });
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
+}
 function withSpace(spaceId, operation, options = {}) {
   return defaultGate.withSpace(spaceId, operation, options);
 }

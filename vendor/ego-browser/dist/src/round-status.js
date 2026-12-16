@@ -59,6 +59,9 @@ async function refreshRoundStatus(timeoutMs = REFRESH_TIMEOUT_MS) {
     statuses.set(spaceId, status ?? { state: "unknown", pages: null });
   }
 }
+function roundStatusPageUrl(spaceId, targetId) {
+  return statuses.get(spaceId)?.pages?.find((page) => page.targetId === targetId)?.url;
+}
 function roundStatusNeedsRefresh() {
   return [...touched].some(([spaceId, space]) => {
     const state = statuses.get(spaceId)?.state;
@@ -148,6 +151,7 @@ export {
   removeRoundStatusPage,
   resetRoundStatus,
   roundStatusNeedsRefresh,
+  roundStatusPageUrl,
   sortPages,
   touchRoundSpace
 };

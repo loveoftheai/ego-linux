@@ -1,4 +1,9 @@
 import {
+  ambientAbortSignal,
+  onAmbientInputPressed,
+  throwIfAmbientAborted
+} from "../plugin-hooks.js";
+import {
   beginLinuxClipboardTransaction
 } from "../clipboard.js";
 const KEYPAD_LOCATION = 3;
@@ -22,6 +27,8 @@ class PageKeyboardController {
   #runObserved;
   #pressedCodes = /* @__PURE__ */ new Set();
   #pressedModifiers = /* @__PURE__ */ new Set();
+  /** Unregisters the cancellation reset of each pressed key's owner. */
+  #pendingResets = /* @__PURE__ */ new Map();
   constructor(services, run, runObserved = run) {
     this.#services = services;
     this.#run = run;
@@ -107,6 +114,7 @@ class PageKeyboardController {
     });
   }
   async #down(sessionId, input) {
+    throwIfAmbientAborted();
     const keyName = resolveSmartModifier(input, this.#services.platform);
     const definition = keyDefinitionForString(
       keyName,
@@ -117,6 +125,17 @@ class PageKeyboardController {
     if (isModifier(definition.key)) {
       this.#pressedModifiers.add(definition.key);
     }
+    this.#pendingResets.get(definition.code)?.();
+    this.#pendingResets.set(
+      definition.code,
+      onAmbientInputPressed(() => {
+        this.#pendingResets.delete(definition.code);
+        this.#pressedCodes.delete(definition.code);
+        if (isModifier(definition.key)) {
+          this.#pressedModifiers.delete(definition.key);
+        }
+      })
+    );
     const text = keyText(definition, this.#pressedModifiers);
     const commands = editingCommands(
       definition.code,
@@ -138,6 +157,7 @@ class PageKeyboardController {
     });
   }
   async #up(sessionId, input) {
+    if (ambientAbortSignal()?.aborted) return;
     const keyName = resolveSmartModifier(input, this.#services.platform);
     const definition = keyDefinitionForString(
       keyName,
@@ -147,6 +167,8 @@ class PageKeyboardController {
       this.#pressedModifiers.delete(definition.key);
     }
     this.#pressedCodes.delete(definition.code);
+    this.#pendingResets.get(definition.code)?.();
+    this.#pendingResets.delete(definition.code);
     await dispatchKey(this.#services, sessionId, {
       type: "keyUp",
       modifiers: this.modifierMask(),

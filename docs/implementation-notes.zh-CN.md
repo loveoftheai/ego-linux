@@ -1110,3 +1110,78 @@ Port 侧：
   `[519 "e2e-final-r3" closed]`）。
 - VERSION → `0.6.0.16-linux.21`；README 版本映射行已更新；上游 clone
   仍在 e24865d 且干净。
+
+## 2026-12-16 linux.22：上游 v2.3.1-beta.2（a35d507）——快照协议 2 + site plugins
+
+- 上游判定：新 beta tag `v2.3.1-beta.2`（`a35d507`，2026-12-15，Merge PR
+  #757），同时是 `origin/dev` HEAD；是 linux.21 基线 `aa6659c` 的直系后继
+  （+102 提交）。`origin/main` 仍停在 `aa6659c`。目标取 tag/dev head
+  `a35d507`。
+- 上游大改两件：
+  1. **快照协议 2**（PR #950，`fe6c852` + `842fdd3`）：SDK 不再后处理
+     快照文本——浏览器自己简化树、验证 locator、报告每个 ref 的 frame
+     来源与表格行指纹、追加视口页脚；公开 Page ref id 由浏览器在
+     `content` 首次读取时打印（`deferRefText` + `pageRefIds` 槽位）。
+     非协议 2 的快照直接报错。`snapshot-result.ts` 与
+     element-resolver 的 locator 复验整体删除。
+  2. **site plugins**（PR #757）：`plugins` / `installPlugin` /
+     `updatePlugin` / `removePlugin` / `runPluginMaintenance` helper 与
+     `page.runPlugin()`；默认关闭，由浏览器开关 `ego.getFeatures()`
+     的 `sitePlugins` 决定（原版是 chrome://flags 开关）；官方插件只在
+     后台维护轮次下载。另：`task.finish({ keep })` 的 keep 变为必填。
+- 绑定层适配（`src/snapshot.js`、`src/ego-bindings.js`，原创实现）：
+  - 返回 `snapshotVersion: 2`；`deferRefText` 时 `pageRefIds = null`，
+    `content` 为惰性属性，首次读取时按槽位把 native id 换成公开 id
+    并缓存（先 spread/序列化会固定 native id，与原版一致）。
+  - refs 带 `frameProvenance`（主文档 `page` 且不带 frameId；iframe
+    文档 `frame` + frameId）。
+  - 表格行指纹 `rowContext`：行节点 backendNodeId + frame + 行内静态
+    文本（跳过可操作元素与 iframe 子树）的 FNV-1a 64 位哈希，十进制
+    字符串。裁剪（视口/interactiveOnly）前标注、graft 后补标 iframe
+    内行；子树根在行内时从 AX 祖先链继承；跨 iframe 边界重置。
+    `expectedRowContext` 请求只回 `{ rowMatches }`，节点不存在或行已
+    变化都回 false。 plain `<table>` 的 `LayoutTable*` AX 角色映射为
+    `table` / `table_row` / `table_cell`（否则行指纹永不生成）。
+  - 文本压缩（空/单子 unnamed container 消失）与视口页脚
+    （`[more content below the viewport: ...]`，格式与旧 SDK 一致）
+    移到绑定层；`includeViewportHint` 时回 `viewportHandled: true`。
+  - `ego.snapshot` honoring `targetId`：捕获指定标签页，并校验其属于
+    当前 task space。
+  - `ego.getFeatures()`：`sitePlugins` 由环境变量
+    `EGO_ENABLE_SITE_PLUGINS=1` 决定（Linux 版开关，默认关，与上游
+    默认一致）。
+- SDK 源码补丁：原六处（page-ledger 实例 id、browser-runtime masking
+  回退 + 下载路由、clipboard Linux transaction + paste、page-model
+  waitForURL/waitForEvent/download arm 保护）以 `git apply --3way`
+  重打，仅 page-keyboard 导入处一处冲突（与新 plugin-hooks 导入并存，
+  已合并）。新增第七处：`plugins/background.ts` 的 Linux CLI 查找——
+  本 port 的运行时是 launcher 启动的普通 Node 进程，`process.execPath`
+  旁没有 CLI；改为依次找 `EGO_BROWSER_CLI_PATH`、execPath 旁、
+  `~/.local/bin/ego-browser`（first-run 安装位置），后台维护轮次才能
+  真正启动。
+- 专项验证（`protocol2-check-2026-12-16-linux22.log`）：同一页面两次
+  快照 Pay ref 公开 id 不变（延迟渲染生效）；视口页脚出现；container
+  压缩生效；行节点被回收改写为另一条记录后，旧 ref 点击报
+  `Stale ref`，同行兄弟 ref 保留、回收行新 ref 重新分配且可点击。
+- 验证（双机门禁，均在 staging 树上，`EGO_ENABLE_SITE_PLUGINS=1`）：
+  - 本机 x64（Chrome 155.0.8059.84）：`--version` →
+    `0.6.0.16-linux.22`；e2e-3r PASS；快照门禁 15/15、301 assertions
+    （含 environment initialization 前置 24；locator quality 上游由 4
+    变 3）；官方 e2e 全量第一遍 96/98（dedicated Worker 与 portable
+    keyboard 两例超时，单跑均过，系负载抖动），第二遍 **98/98
+    （100%），1555 assertions**，含 site plugins 6 例（后台下载轮次
+    真启动并装好官方插件）；npm test 876 例、874 通过、1 跳过，唯一
+    失败仍是已知沙盒 DNS 拦截。
+  - Spark ARM（Chrome 153）：e2e-3r PASS；协议 2 专项 PASS；官方 e2e
+    全量 **98/98（100%），1555 assertions**（site plugins 6 例全过）；
+    npm test **876/876 全过**。Spark 机器连续运行 22 天，12-09 的
+    Chrome 网络故障未复发。
+  - 日志：`hidden_files/2026-12-16-linux22-e2e-3r.log`、
+    `e2e-snapshot-2026-12-16-linux22.log`、
+    `2026-12-16-linux22-e2e-full.log`（首遍 96/98）、
+    `2026-12-16-linux22-e2e-rerun.log`、
+    `2026-12-16-linux22-e2e-full2.log`（98/98）、
+    `npm-test-2026-12-16-linux22.log`、
+    `2026-12-16-spark-arm-e2e.log`、
+    `protocol2-check-2026-12-16-linux22.log`、
+    `protocol2-check-2026-12-16-spark-arm.log`。

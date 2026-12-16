@@ -14,7 +14,6 @@ import {
 import { invokeEgo } from "../ego-errors.js";
 import { resolveElementCenter } from "../element-resolver.js";
 import { resolveInPageFrames } from "./element-ops.js";
-import { compactSnapshotResult } from "../snapshot-result.js";
 import {
   browserRefMap,
   ensureRefMapForRef,
@@ -24,12 +23,17 @@ async function drainEvents() {
   const sessionId = isBrowserRuntime() ? await ensureSession() : void 0;
   return drainBrowserEvents(sessionId);
 }
+async function captureSnapshot(options = {}, page) {
+  const request = page ? {
+    ...options,
+    ...page,
+    deferRefText: true,
+    ...options.scope === "only_within_viewport" ? { includeViewportHint: true } : {}
+  } : options;
+  return invokeEgo("snapshot", () => browserEgo().snapshot(request));
+}
 async function snapshot(options = {}) {
-  const result = await invokeEgo(
-    "snapshot",
-    () => browserEgo().snapshot(options)
-  );
-  compactSnapshotResult(result);
+  const result = await captureSnapshot(options);
   browserSnapshotRefsToRefMap(browserRefMap, result.refs || []);
   return result;
 }
@@ -147,6 +151,7 @@ function assertScreenshotScale(scale) {
 export {
   captureScreenshot,
   captureScreenshotForSession,
+  captureSnapshot,
   drainEvents,
   elementCenter,
   snapshot,

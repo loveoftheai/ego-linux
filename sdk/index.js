@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { existsSync, writeSync, readFileSync, rmSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve, join, isAbsolute, win32 } from 'node:path';
-import { writeFile, mkdir, copyFile, rm, stat, readFile, readdir } from 'node:fs/promises';
+import { existsSync, writeSync, readFileSync, rmSync, mkdirSync, readdirSync, statSync, writeFileSync, renameSync, utimesSync, openSync, closeSync } from 'node:fs';
+import { dirname, resolve, join, isAbsolute, win32, posix, sep, relative } from 'node:path';
+import { writeFile, mkdir, copyFile, rm, stat, readdir, readFile, open, mkdtemp } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { loadEnvFile as loadEnvFile$1, stdout, stderr, stdin } from 'node:process';
-import { inspect } from 'node:util';
-import { randomInt } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { AsyncLocalStorage, createHook } from 'node:async_hooks';
+import { inspect, promisify } from 'node:util';
+import { randomInt, createHash } from 'node:crypto';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { setTimeout as setTimeout$1 } from 'node:timers/promises';
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
@@ -31,6 +31,14 @@ function runtimeStateDir() {
     return resolvePath(process.env.EGO_BROWSER_STATE_DIR ||
         join(homedir(), ".ego-browser", "state"));
 }
+/**
+ * Root of installed and locally developed site plugins. Plugins are user
+ * data, so they live next to the runtime state rather than inside it.
+ */
+function pluginHomeDir() {
+    return resolvePath(process.env.EGO_BROWSER_PLUGIN_HOME ||
+        join(homedir(), ".ego-browser", "plugins"));
+}
 function resolvePath(path) {
     if (path.startsWith("~")) {
         return resolve(process.env.HOME || process.env.USERPROFILE || ".", path.slice(1));
@@ -48,12 +56,226 @@ function loadEnv() {
     loadEnvFile(resolve(agentWorkspace(), ".env"));
 }
 
+/**
+ * Late-bound links between the Page model and the plugin runtime.
+ *
+ * The plugin runtime needs the full helper context, which is assembled in
+ * helpers.ts, and helpers.ts imports the Page model. Registering the runtime
+ * here at load time keeps page-model.ts free of an import cycle.
+ */
+let runner;
+let pageTouched;
+function setPluginRunner(next) {
+    runner = next;
+}
+function pluginRunner() {
+    if (!runner) {
+        throw new Error("site plugins are not available in this ego-browser build");
+    }
+    return runner;
+}
+function setPageTouchedListener(next) {
+    pageTouched = next;
+}
+/** Called whenever a Page resolves its tab during a round. */
+function notifyPageTouched(page, task) {
+    if (!pageTouched)
+        return;
+    try {
+        pageTouched(page, task);
+    }
+    catch {
+        // Discovery hints are advisory and must never fail a Page operation.
+    }
+}
+const ambientAbort = new AsyncLocalStorage();
+/**
+ * Run `fn` so that native operations it queues are cancelled when `signal`
+ * aborts (a timed-out site plugin must not reach the browser later).
+ */
+function runWithAbortSignal(signal, fn) {
+    return ambientAbort.run(signal, fn);
+}
+/** The abort signal of the code running now, if it set one. */
+function ambientAbortSignal() {
+    return ambientAbort.getStore();
+}
+/**
+ * Throw when the code running now belongs to a cancelled site plugin. Called
+ * before every browser command and native call, so a timed-out plugin's
+ * in-flight work (activation, selector retries, input) stops at its next step
+ * instead of acting after TIMEOUT was reported.
+ */
+function throwIfAmbientAborted() {
+    const signal = ambientAbort.getStore();
+    if (signal?.aborted)
+        throw signal.reason;
+}
+/**
+ * Wait `ms` milliseconds, or reject at once when the code running now belongs
+ * to a site plugin that is cancelled meanwhile. Operations hold the native
+ * gate while they wait (a key held with { delay }, a settle pause), so a
+ * plain timer would keep the caller's next Page action queued after TIMEOUT.
+ */
+function abortableSleep(ms) {
+    const signal = ambientAbort.getStore();
+    if (!signal)
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    if (signal.aborted)
+        return Promise.reject(signal.reason);
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        signal.addEventListener("abort", onAbort, { once: true });
+    });
+}
+/**
+ * Wait for shared work (a session attachment other callers also await), but
+ * stop waiting when the code running now belongs to a site plugin that is
+ * cancelled meanwhile. The work itself continues for the other callers. The
+ * caller may hold the native gate while it waits, so without this a stalled
+ * attachment kept every task space's next action queued after TIMEOUT.
+ */
+function abortableWait(promise) {
+    const signal = ambientAbort.getStore();
+    if (!signal)
+        return promise;
+    if (signal.aborted) {
+        promise.catch(() => { });
+        return Promise.reject(signal.reason);
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then((value) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+        }, (error) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(error);
+        });
+    });
+}
+const abortCleanups = new WeakMap();
+const cleanedUp = new WeakSet();
+/**
+ * Register how to undo browser state that code running under an ambient abort
+ * signal set up and still owns, such as an armed file chooser or download
+ * waiter. When that code ends, the plugin runtime awaits these cleanups
+ * outside the cancelled context, so the caller's next wait does not find the
+ * Page still claimed and the round does not end before the browser is reset.
+ * Returns a function that unregisters the cleanup once the state is released.
+ */
+function onAmbientCleanup(cleanup) {
+    const signal = ambientAbort.getStore();
+    if (!signal)
+        return () => { };
+    // Registered after cleanup already ran: undo it right away.
+    if (cleanedUp.has(signal)) {
+        void runWithoutAbortSignal(() => Promise.resolve().then(cleanup)).catch(() => { });
+        return () => { };
+    }
+    let cleanups = abortCleanups.get(signal);
+    if (!cleanups)
+        abortCleanups.set(signal, (cleanups = new Set()));
+    cleanups.add(cleanup);
+    return () => {
+        cleanups.delete(cleanup);
+    };
+}
+/** Run the cleanups registered under `signal`, each bounded. Never rejects. */
+async function runAmbientCleanups(signal, timeoutMs = 3_000) {
+    cleanedUp.add(signal);
+    const cleanups = abortCleanups.get(signal);
+    if (!cleanups)
+        return;
+    abortCleanups.delete(signal);
+    await runWithoutAbortSignal(() => Promise.allSettled([...cleanups].map((cleanup) => {
+        let timer;
+        return Promise.race([
+            Promise.resolve().then(cleanup),
+            new Promise((resolve) => {
+                timer = setTimeout(resolve, timeoutMs);
+            }),
+        ]).finally(() => clearTimeout(timer));
+    })));
+}
+const inputResets = new WeakMap();
+/**
+ * Register how to forget input state (pressed keys, mouse buttons) that a
+ * controller recorded for code running under an ambient abort signal. When
+ * that code is cancelled, its held input is released through CDP and these
+ * resets run, so the controller does not keep reporting a released key.
+ */
+function onAmbientInputPressed(reset) {
+    const signal = ambientAbort.getStore();
+    if (!signal)
+        return () => { };
+    // Recorded after cleanup already ran: forget it right away.
+    if (signal.aborted) {
+        reset();
+        return () => { };
+    }
+    let resets = inputResets.get(signal);
+    if (!resets)
+        inputResets.set(signal, (resets = new Set()));
+    resets.add(reset);
+    // Call once the input is released: the reset must not later clear the
+    // same key or button pressed again by someone else.
+    return () => {
+        resets.delete(reset);
+    };
+}
+/** Run and forget the input resets registered under `signal`. */
+function resetAmbientInput(signal) {
+    const resets = inputResets.get(signal);
+    if (!resets)
+        return;
+    inputResets.delete(signal);
+    for (const reset of resets) {
+        try {
+            reset();
+        }
+        catch {
+            // A failed reset leaves only stale state, as before.
+        }
+    }
+}
+/**
+ * Run `fn` outside any ambient abort signal: cleanup of a cancelled plugin
+ * (releasing held input) must not be rejected by its own cancellation, nor
+ * by that of an outer plugin that called it.
+ */
+function runWithoutAbortSignal(fn) {
+    return ambientAbort.exit(fn);
+}
+/**
+ * Async context of the site plugin run that is executing now. The plugin
+ * runtime uses it to find timers and handles a plugin created; shared SDK
+ * work started on the plugin's behalf is excluded with runAsSharedWork().
+ */
+const pluginRunContext = new AsyncLocalStorage();
+/**
+ * Start work whose result other callers share (a session attachment, domain
+ * setup): it belongs to no plugin, so neither a plugin's cancellation nor its
+ * timeout cleanup (which unrefs the plugin's handles) may affect it.
+ */
+function runAsSharedWork(fn) {
+    return pluginRunContext.exit(() => ambientAbort.exit(fn));
+}
+
 loadEnv();
 const NAME = process.env.EGO_BROWSER_NAME || "default";
 const state = {
     cdpOverride: null,
     now: () => Date.now(),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    sleep: abortableSleep,
     platform: process.platform,
     agentWorkspace: () => agentWorkspace(),
     writeFile,
@@ -173,7 +395,7 @@ const REFRESH_TIMEOUT_MS = 1_500;
  * reminds the agent that every open Page costs memory.
  */
 const REUSE_HINT_PAGE_COUNT = 5;
-const touched = new Map();
+const touched$1 = new Map();
 const statuses = new Map();
 /** A failed final check freezes the status and explains why it is unknown. */
 const refreshFailures = new Map();
@@ -182,7 +404,7 @@ const refreshFailures = new Map();
  * wins, so a space claimed again in the same round reports the new handle.
  */
 function touchRoundSpace(spaceId, name, refresh) {
-    touched.set(spaceId, { name, refresh });
+    touched$1.set(spaceId, { name, refresh });
 }
 /** Cache the latest known status; the exit path cannot read the browser. */
 function recordRoundSpaceStatus(spaceId, status) {
@@ -223,7 +445,7 @@ function removeRoundStatusPage(spaceId, label) {
  * be read in time reports `unknown`.
  */
 async function refreshRoundStatus(timeoutMs = REFRESH_TIMEOUT_MS) {
-    const pending = [...touched].filter(([spaceId, space]) => {
+    const pending = [...touched$1].filter(([spaceId, space]) => {
         const state = statuses.get(spaceId)?.state;
         return space.refresh && (state === undefined || state === "ready");
     });
@@ -251,9 +473,15 @@ async function refreshRoundStatus(timeoutMs = REFRESH_TIMEOUT_MS) {
         statuses.set(spaceId, status ?? { state: "unknown", pages: null });
     }
 }
+/** URL of a Page as read by this round's status refresh, if it was read. */
+function roundStatusPageUrl(spaceId, targetId) {
+    return statuses
+        .get(spaceId)
+        ?.pages?.find((page) => page.targetId === targetId)?.url;
+}
 /** Whether a round-end refresh has anything to read. */
 function roundStatusNeedsRefresh() {
-    return [...touched].some(([spaceId, space]) => {
+    return [...touched$1].some(([spaceId, space]) => {
         const state = statuses.get(spaceId)?.state;
         return space.refresh && (state === undefined || state === "ready");
     });
@@ -263,14 +491,14 @@ function roundStatusNeedsRefresh() {
  * into the line (`p3 new from p1`); the rest are returned for the caller.
  */
 function formatRoundStatus(notices) {
-    if (touched.size === 0)
+    if (touched$1.size === 0)
         return { line: "", remainingNotices: notices };
     const noticeByTarget = new Map(notices.map((notice) => [
         noticeKey(notice.spaceId, notice.targetId),
         notice,
     ]));
     const folded = new Set();
-    const parts = [...touched].map(([spaceId, space]) => {
+    const parts = [...touched$1].map(([spaceId, space]) => {
         const status = statuses.get(spaceId) ?? { state: "unknown", pages: null };
         const head = `${spaceId} ${JSON.stringify(space.name)} ${status.state}`;
         if (status.state === "unknown") {
@@ -294,7 +522,7 @@ function formatRoundStatus(notices) {
 }
 /** Clear round state. Real runs get a new process; tests can reuse one. */
 function resetRoundStatus() {
-    touched.clear();
+    touched$1.clear();
     statuses.clear();
     refreshFailures.clear();
 }
@@ -361,6 +589,10 @@ let flushed = false;
 let lifecycleHooked = false;
 let finalizing = false;
 let hardStopsSuppressed = 0;
+let finalizers = [];
+let finalizersRun = null;
+let preface = [];
+const FINALIZER_TIMEOUT_MS = 5_000;
 /** Buffer one already-formatted cliLog chunk (the trailing newline is included). */
 function bufferOutput(chunk) {
     buffer.push(chunk);
@@ -390,6 +622,55 @@ function markHardStop(message) {
         hardStopMessage = message;
     }
 }
+/** Register a finalizer for the current round; see RoundFinalizer. */
+function registerRoundFinalizer(finalizer) {
+    finalizers.push(finalizer);
+}
+/** Run registered finalizers once, each bounded by a short timeout. */
+function runRoundFinalizers() {
+    if (finalizersRun)
+        return finalizersRun;
+    const pending = finalizers;
+    finalizers = [];
+    finalizersRun = (async () => {
+        if (hardStopMessage !== null)
+            return;
+        // A finalizer only decorates a finished round. An ego call it makes can
+        // hit a space the round just finished or handed off; that must not mark
+        // the round as hard-stopped and discard its output.
+        hardStopsSuppressed += 1;
+        try {
+            for (const finalizer of pending) {
+                await runFinalizer(finalizer);
+            }
+        }
+        finally {
+            hardStopsSuppressed -= 1;
+        }
+    })();
+    return finalizersRun;
+}
+async function runFinalizer(finalizer) {
+    let timer;
+    try {
+        const result = await Promise.race([
+            finalizer(),
+            new Promise((resolve) => {
+                timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, undefined);
+            }),
+        ]);
+        if (result?.text) {
+            preface.push(result.text.endsWith("\n") ? result.text : `${result.text}\n`);
+            result.commit?.();
+        }
+    }
+    catch {
+        // Finalizers add hints; their failures must not change the round.
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
 /**
  * Emit the run's output exactly once.
  *
@@ -414,6 +695,9 @@ function flushSink(stream, thrown) {
         }
     }
     else {
+        if (!thrown)
+            for (const chunk of preface)
+                stream.write(chunk);
         for (const chunk of buffer)
             stream.write(chunk);
         const status = formatRoundStatus(pageNotices);
@@ -424,6 +708,7 @@ function flushSink(stream, thrown) {
             stream.write(status.line);
     }
     buffer = [];
+    preface = [];
 }
 /**
  * Re-read the task spaces this round operated before the status line is
@@ -431,12 +716,16 @@ function flushSink(stream, thrown) {
  * the meantime must not turn its output into a hard stop: errors from this
  * read only mark that space `unknown`. Never rejects.
  */
-async function finalizeRoundStatus() {
+async function finalizeRoundStatus({ thrown = false, } = {}) {
     if (hardStopMessage !== null)
         return;
     hardStopsSuppressed += 1;
     try {
         await refreshRoundStatus();
+        // A thrown round drops its preface, so its finalizers (plugin hints,
+        // which record what they showed) must not run.
+        if (!thrown)
+            await runRoundFinalizers();
     }
     finally {
         hardStopsSuppressed -= 1;
@@ -447,6 +736,9 @@ function resetSink() {
     buffer = [];
     hardStopMessage = null;
     flushed = false;
+    finalizers = [];
+    finalizersRun = null;
+    preface = [];
     finalizing = false;
     resetPageNotices();
     resetRoundStatus();
@@ -487,7 +779,8 @@ function installLifecycleFlush(stream, lifecycle = process) {
     lifecycle.on("beforeExit", () => {
         if (flushed || finalizing)
             return;
-        if (hardStopMessage !== null || !roundStatusNeedsRefresh()) {
+        if (hardStopMessage !== null ||
+            (!roundStatusNeedsRefresh() && finalizers.length === 0)) {
             flushSink(writer, false);
             return;
         }
@@ -711,6 +1004,7 @@ function buildEgoError(err, op) {
  * this helper because observing user control is their expected result, not a hard stop.
  */
 async function invokeEgo(op, invoke) {
+    throwIfAmbientAborted();
     let result;
     try {
         result = await invoke();
@@ -7107,6 +7401,31 @@ const PUBLIC_API_SCHEMA = [
         summary: "Resume an Agent-owned space after user approval and return TaskSpace.",
     },
     {
+        name: "plugins",
+        signature: "await plugins(urlOrHost? | { query?, url? })",
+        summary: "List site plugins (local, installed, and official ones still downloading in the background) with their page.runPlugin calls, arguments, and result shapes.",
+    },
+    {
+        name: "installPlugin",
+        signature: "await installPlugin(source, { allowThirdParty? })",
+        summary: "Install an official plugin id, or a third-party directory, bundle URL, .git URL, or github:owner/repo[/path][#ref]. Third-party plugins run with your script's full access: install one only when the user explicitly asked, with allowThirdParty: true.",
+    },
+    {
+        name: "updatePlugin",
+        signature: "await updatePlugin(id?)",
+        summary: "Update installed plugins to their newest version now; third-party plugins update only this way.",
+    },
+    {
+        name: "runPluginMaintenance",
+        signature: "await runPluginMaintenance()",
+        summary: "Download and update official plugins now, and uninstall ones the official index no longer lists. Ego runs this in the background on its own; call it only when the user asks to refresh plugins.",
+    },
+    {
+        name: "removePlugin",
+        signature: "await removePlugin(id)",
+        summary: "Remove an installed plugin; background maintenance does not reinstall an official one until you install it again.",
+    },
+    {
         name: "TaskSpace.spaceId",
         signature: "task.spaceId",
         summary: "Stable numeric identifier for this task space.",
@@ -7499,6 +7818,12 @@ const PUBLIC_API_SCHEMA = [
         summary: "Set files on an intercepted chooser and return any JavaScript dialog opened by the upload.",
     },
     {
+        name: "Page.runPlugin",
+        signature: "await page.runPlugin(ref, args?, { timeout? })",
+        summary: 'Run a site plugin command such as "x/timeline" with this Page and return its structured result. Official plugins install and update silently; errors carry a code and a Next: step. timeout defaults to 120000.',
+        options: { timeout },
+    },
+    {
         name: "Page.close",
         signature: "await page.close()",
         summary: "Close this Page after confirming its tab disappeared.",
@@ -7664,7 +7989,7 @@ function validateOptionValue(apiName, optionName, value, specification) {
             break;
         case "stringRecord":
             valid =
-                isPlainObject(value) &&
+                isPlainObject$1(value) &&
                     Object.values(value).every((item) => typeof item === "string");
             break;
         case "point":
@@ -7696,11 +8021,11 @@ function validateOptionValue(apiName, optionName, value, specification) {
         throw new TypeError(`${apiName} ${optionName} must be one of ${specification.values.join(", ")}`);
     }
 }
-function isPlainObject(value) {
+function isPlainObject$1(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function isPoint(value) {
-    if (!isPlainObject(value))
+    if (!isPlainObject$1(value))
         return false;
     const keys = Object.keys(value);
     return (keys.length === 2 &&
@@ -7712,7 +8037,7 @@ function isPoint(value) {
         Number.isFinite(value.y));
 }
 function isClip(value) {
-    if (!isPlainObject(value))
+    if (!isPlainObject$1(value))
         return false;
     const keys = Object.keys(value);
     const allowed = new Set(["x", "y", "width", "height", "scale"]);
@@ -8089,6 +8414,10 @@ function installStaleEgoBrowserGuard(target) {
 }
 
 const DEFAULT_RESPONSE_TIMEOUT_MS = 15000;
+// A cleanup request sent after its plugin was cancelled (key up, release an
+// object) may hold the caller's native gate lease while it waits; cancellation
+// can no longer end that wait, so it gets a short timeout instead.
+const CLEANUP_AFTER_CANCEL_TIMEOUT_MS = 1000;
 /**
  * How long one renderer-bound CDP command may go unanswered before the
  * runtime gives up on it. Read per call so a test process can shorten the
@@ -8499,7 +8828,175 @@ function subscribePageEvents(targetId, listener) {
             pageEventSubscribers.delete(targetId);
     };
 }
+/**
+ * Commands a cancelled site plugin may still send: releasing input already
+ * pressed (key-up, mouse release, touch end/cancel, drag cancel) and undoing
+ * browser state it set up (file chooser interception, remote objects). They
+ * only clean up, so letting them through avoids leaving keys held or
+ * interception enabled; every other command from it is rejected.
+ */
+function isAllowedAfterCancel(method, params) {
+    const type = params?.type;
+    return ((method === "Input.dispatchKeyEvent" && type === "keyUp") ||
+        (method === "Input.dispatchMouseEvent" && type === "mouseReleased") ||
+        (method === "Input.dispatchTouchEvent" &&
+            (type === "touchEnd" || type === "touchCancel")) ||
+        (method === "Input.dispatchDragEvent" && type === "dragCancel") ||
+        (method === "Page.setInterceptFileChooserDialog" &&
+            params?.enabled === false) ||
+        method === "Runtime.releaseObject" ||
+        method === "Runtime.releaseObjectGroup");
+}
+let gateSpaceProvider = () => undefined;
+/** The native gate reports the task space the current operation runs in. */
+function setGateSpaceProvider(provider) {
+    gateSpaceProvider = provider;
+}
+const heldInput = new WeakMap();
+/**
+ * The cleanup records that hold each pressed key, button or touch now. A press
+ * by anyone else (the Agent, another plugin) takes it over, so a plugin's
+ * cleanup never releases input the new owner still holds.
+ */
+const pressOwners = new Map();
+function pressKey$1(method, params, sessionId) {
+    const type = params?.type;
+    if (method === "Input.dispatchKeyEvent" &&
+        (type === "keyDown" || type === "rawKeyDown")) {
+        return `key:${sessionId}:${params.code || params.key}`;
+    }
+    if (method === "Input.dispatchMouseEvent" && type === "mousePressed") {
+        return `mouse:${sessionId}:${params.button}`;
+    }
+    if (method === "Input.dispatchTouchEvent" && type === "touchStart") {
+        return `touch:${sessionId}`;
+    }
+    return undefined;
+}
+function releaseKey(method, params, sessionId) {
+    const type = params?.type;
+    if (method === "Input.dispatchKeyEvent" && type === "keyUp") {
+        return `key:${sessionId}:${params.code || params.key}`;
+    }
+    if (method === "Input.dispatchMouseEvent" && type === "mouseReleased") {
+        return `mouse:${sessionId}:${params.button}`;
+    }
+    if (method === "Input.dispatchTouchEvent" &&
+        (type === "touchEnd" || type === "touchCancel")) {
+        return `touch:${sessionId}`;
+    }
+    return undefined;
+}
+function trackHeldInput(method, params, sessionId) {
+    if (!method.startsWith("Input."))
+        return undefined;
+    const signal = ambientAbortSignal();
+    const released = releaseKey(method, params, sessionId);
+    if (released) {
+        // Whoever releases it, the input is no longer held: once the release
+        // was sent, drop the cleanup record of the caller that pressed it. A
+        // failed release keeps the record, so cleanup still retries it.
+        const owner = pressOwners.get(released);
+        const mine = signal ? heldInput.get(signal) : undefined;
+        return () => {
+            mine?.delete(released);
+            if (pressOwners.get(released) !== owner)
+                return;
+            owner?.delete(released);
+            pressOwners.delete(released);
+        };
+    }
+    const pressed = pressKey$1(method, params, sessionId);
+    if (!pressed)
+        return undefined;
+    const previous = pressOwners.get(pressed);
+    const mine = signal ? heldInput.get(signal) : undefined;
+    if (previous && previous !== mine)
+        previous.delete(pressed);
+    pressOwners.delete(pressed);
+    if (!signal)
+        return undefined;
+    let held = mine;
+    if (!held)
+        heldInput.set(signal, (held = new Map()));
+    pressOwners.set(pressed, held);
+    const target = {
+        method,
+        sessionId,
+        targetId: sessionId ? sessionTargets.get(sessionId) : undefined,
+        spaceId: gateSpaceProvider(),
+    };
+    if (method === "Input.dispatchKeyEvent") {
+        held.set(pressed, {
+            ...target,
+            params: {
+                type: "keyUp",
+                key: params.key,
+                code: params.code,
+                windowsVirtualKeyCode: params.windowsVirtualKeyCode,
+                nativeVirtualKeyCode: params.nativeVirtualKeyCode,
+            },
+        });
+    }
+    else if (method === "Input.dispatchMouseEvent") {
+        held.set(pressed, {
+            ...target,
+            params: {
+                // CDP cannot cancel a press, and a release over the pressed element
+                // clicks it, so a cancelled plugin's click would still happen. The
+                // browser clicks the common ancestor of the press and release
+                // targets: release outside the viewport, where that is only <html>.
+                type: "mouseReleased",
+                x: -10,
+                y: -10,
+                button: params.button,
+                clickCount: params.clickCount ?? 1,
+            },
+        });
+    }
+    else {
+        held.set(pressed, {
+            ...target,
+            params: { type: "touchCancel", touchPoints: [] },
+        });
+    }
+    return undefined;
+}
+/**
+ * Forget a press recorded against `sessionId`, when the command is about to
+ * be sent again on another session after the first was lost.
+ */
+function forgetHeldPress(method, params, sessionId) {
+    const signal = ambientAbortSignal();
+    const pressed = pressKey$1(method, params, sessionId);
+    if (!pressed)
+        return;
+    const held = signal && heldInput.get(signal);
+    if (pressOwners.get(pressed) === held)
+        pressOwners.delete(pressed);
+    held?.delete(pressed);
+}
+/** Input still held by code that ran under `signal`, keyed for release. */
+function heldInputEntries(signal) {
+    return [...(heldInput.get(signal) ?? [])];
+}
+const inputCleanedUp = new WeakSet();
+/** Cleanup ran for `signal`: drop the cancelled code's late input. */
+function markInputCleanedUp(signal) {
+    inputCleanedUp.add(signal);
+}
+/** Forget a held input once its release was sent. */
+function markInputReleased(signal, key) {
+    heldInput.get(signal)?.delete(key);
+}
 function rawCdp(method, params = {}, sessionId = undefined, timeoutMs = responseTimeoutMs()) {
+    try {
+        if (!isAllowedAfterCancel(method, params))
+            throwIfAmbientAborted();
+    }
+    catch (error) {
+        return Promise.reject(error);
+    }
     const runtime = browserEgo();
     bindRuntimeCallbacks(runtime);
     const id = nextMessageId++;
@@ -8509,8 +9006,23 @@ function rawCdp(method, params = {}, sessionId = undefined, timeoutMs = response
         params,
         ...(sessionId ? { sessionId } : {}),
     });
+    // A request issued by a site plugin is abandoned on the SDK side when that
+    // plugin is cancelled (the browser may still finish it): the operation
+    // awaiting it unwinds at once and frees its gate lease in order.
+    const cancelSignal = ambientAbortSignal();
+    if (cancelSignal?.aborted) {
+        timeoutMs = Math.min(timeoutMs, CLEANUP_AFTER_CANCEL_TIMEOUT_MS);
+    }
     return new Promise((resolve, reject) => {
+        const onCancel = () => {
+            if (!pending.has(id))
+                return;
+            clearTimeout(timer);
+            pending.delete(id);
+            reject(cancelSignal.reason);
+        };
         const timer = setTimeout(() => {
+            cancelSignal?.removeEventListener("abort", onCancel);
             pending.delete(id);
             // Commands sent outside browserCdp() skip its dialog check. Name the
             // dialog if one is what stalled this command.
@@ -8528,35 +9040,60 @@ function rawCdp(method, params = {}, sessionId = undefined, timeoutMs = response
             sessionId,
             resolve: (response) => {
                 clearTimeout(timer);
+                cancelSignal?.removeEventListener("abort", onCancel);
                 resolve(response);
             },
             reject: (error) => {
                 clearTimeout(timer);
+                cancelSignal?.removeEventListener("abort", onCancel);
                 reject(error);
             },
         });
+        cancelSignal?.addEventListener("abort", onCancel, { once: true });
         try {
             runtime.sendCDPMessage(payload);
         }
         catch (error) {
             clearTimeout(timer);
+            cancelSignal?.removeEventListener("abort", onCancel);
             pending.delete(id);
             reject(buildEgoError(error));
         }
     });
 }
 async function browserCdp(method, params = {}, sessionId = undefined, timeoutMs = responseTimeoutMs()) {
+    if (!isAllowedAfterCancel(method, params))
+        throwIfAmbientAborted();
+    // Once a cancelled plugin's held input was released by its cleanup, its own
+    // late releases are dropped: the Agent may have pressed that key since.
+    const ambient = ambientAbortSignal();
+    if (ambient?.aborted &&
+        inputCleanedUp.has(ambient) &&
+        method.startsWith("Input.")) {
+        return {};
+    }
+    return sendBrowserCdp(method, params, sessionId, timeoutMs);
+}
+async function sendBrowserCdp(method, params = {}, sessionId = undefined, timeoutMs = responseTimeoutMs()) {
     // Test mock: cdpOverride bypasses everything including session injection.
     // Include the effective timeout so tests can verify timing contracts without
     // waiting for a real CDP deadline.
     if (state.cdpOverride) {
-        return state.cdpOverride(method, params, sessionId, timeoutMs);
+        const released = trackHeldInput(method, params, sessionId);
+        const response = await state.cdpOverride(method, params, sessionId, timeoutMs);
+        released?.();
+        return response;
     }
     const explicit = sessionId !== undefined;
     let effective = sessionId;
     if (!explicit && !BROWSER_LEVEL(method)) {
         effective = await ensureSession();
     }
+    // Held input is recorded with the session actually used, so cleanup
+    // releases it in that tab even if the default target changes meanwhile.
+    // A press is recorded before it is sent; a release clears the record only
+    // once it was sent, so a failed release is still retried by the cleanup.
+    const released = trackHeldInput(method, params, effective);
     const dialog = effective && !DIALOG_SAFE_METHOD(method) ? pendingDialog(effective) : null;
     if (dialog) {
         throw new PageDialogOpenedError(method, effective, dialog, {
@@ -8566,6 +9103,7 @@ async function browserCdp(method, params = {}, sessionId = undefined, timeoutMs 
     try {
         const response = await rawCdp(method, params, effective, timeoutMs);
         recordCommandState(method, params, effective, response);
+        released?.();
         return response;
     }
     catch (error) {
@@ -8577,8 +9115,14 @@ async function browserCdp(method, params = {}, sessionId = undefined, timeoutMs 
             if (lostTargetId)
                 clearTargetSession(lostTargetId);
             const fresh = await ensureSession(lostTargetId);
+            // The input is re-sent on the fresh session: track it there, or
+            // cleanup would try to release it on the dead one.
+            forgetHeldPress(method, params, effective);
+            const releasedFresh = trackHeldInput(method, params, fresh);
             const response = await rawCdp(method, params, fresh, timeoutMs);
             recordCommandState(method, params, fresh, response);
+            released?.();
+            releasedFresh?.();
             return response;
         }
         throw error;
@@ -8655,9 +9199,11 @@ async function ensureSession(requestedTargetId = undefined, timeoutMs = response
     defaultTargetId = targetId;
     const target = targetState(targetId);
     if (target.sessionInflight) {
-        return target.sessionInflight;
+        return abortableWait(target.sessionInflight);
     }
-    target.sessionInflight = (async () => {
+    // Shared by every caller that needs this session: start it as shared work,
+    // so a cancelled plugin's cleanup cannot unref its timers.
+    target.sessionInflight = runAsSharedWork(async () => {
         try {
             if (!target.sessionId) {
                 const attached = await rawCdp("Target.attachToTarget", { targetId, flatten: true }, undefined, timeoutMs);
@@ -8679,8 +9225,16 @@ async function ensureSession(requestedTargetId = undefined, timeoutMs = response
         finally {
             target.sessionInflight = null;
         }
-    })();
-    return target.sessionInflight;
+    });
+    return abortableWait(target.sessionInflight);
+}
+/**
+ * The session attachment in progress for a target, if any. It is shared work
+ * that keeps sending setup commands after a cancelled caller stopped waiting
+ * for it, so the native gate keeps the caller's space selected until it ends.
+ */
+function sessionAttachInProgress(targetId) {
+    return targetStates.get(targetId)?.sessionInflight ?? null;
 }
 /**
  * Attach sessions for every live OOPIF that belongs to one top-level Page.
@@ -8964,6 +9518,13 @@ async function pageNetworkSessions(sessionId, timeoutMs = responseTimeoutMs()) {
     return [...new Set([currentMainSession, ...frameSessions.values()])];
 }
 /**
+ * Turning interception off is housekeeping, also run by a cancelled site
+ * plugin's cleanup, which waits at most 3 s (runAmbientCleanups). A shorter
+ * timeout lets the request settle within that budget, so no response timer
+ * outlives the cleanup and keeps the round's process alive.
+ */
+const CHOOSER_DISABLE_TIMEOUT_MS = 2_000;
+/**
  * Suppress the operating-system file picker and observe the next chooser in
  * one Page session. The caller owns the short-lived interception and must
  * dispose it after setting files or completing an input action.
@@ -9000,29 +9561,47 @@ function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
             if (cancel) {
                 // An empty file list completes the intercepted chooser without opening
                 // the native picker or changing the input's current selection.
-                interception.cancelPromise = rawCdp("DOM.setFileInputFiles", { files: [], backendNodeId: value.backendNodeId }, sessionId).catch(() => { });
+                // Bounded like the disable below: disposal awaits it, and a stalled
+                // response would otherwise hold the action's gate for the full CDP
+                // timeout, also after a cancelled site plugin reported TIMEOUT.
+                interception.cancelPromise = rawCdp("DOM.setFileInputFiles", { files: [], backendNodeId: value.backendNodeId }, sessionId, CHOOSER_DISABLE_TIMEOUT_MS).catch(() => { });
             }
         },
         peek() {
             return observed;
         },
-        async dispose(reason) {
-            if (target.fileChooserInterception !== interception)
-                return;
+        dispose(reason) {
+            // A second call (a cancelled site plugin's cleanup while the action
+            // disposes) waits for the disposal in progress instead of returning
+            // before it finished.
+            if (interception.disposal)
+                return interception.disposal;
+            if (target.fileChooserInterception !== interception) {
+                return Promise.resolve();
+            }
             target.fileChooserInterception = null;
             clearTimeout(interception.timer);
             if (!observed && reason)
                 rejectEvent(reason);
-            await interception.ready.catch(() => { });
-            await interception.cancelPromise;
-            const disable = rawCdp("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId).catch(() => { });
-            if (target.pendingDialog) {
-                return;
-            }
-            await disable;
+            interception.disposal = (async () => {
+                await interception.ready.catch(() => { });
+                await interception.cancelPromise;
+                const disable = rawCdp("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId, CHOOSER_DISABLE_TIMEOUT_MS).catch(() => { });
+                if (target.pendingDialog) {
+                    return;
+                }
+                await disable;
+            })();
+            return interception.disposal;
         },
     };
     target.fileChooserInterception = interception;
+    // A cancelled site plugin must not leave the Page intercepting choosers,
+    // also after the chooser opened and before setFiles() disposed it. The
+    // cleanup stays registered until the plugin ends: dispose() waits for a
+    // disposal in progress, and is a no-op once another interception replaced
+    // this one.
+    onAmbientCleanup(() => interception.dispose(new Error("the site plugin was cancelled")));
     interception.ready = rawCdp("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId)
         .then(() => {
         interception.timer = setTimeout(() => {
@@ -9031,13 +9610,17 @@ function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
             if (target.fileChooserInterception === interception) {
                 target.fileChooserInterception = null;
                 rejectEvent(error);
-                void rawCdp("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId).catch(() => { });
+                void rawCdp("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId, CHOOSER_DISABLE_TIMEOUT_MS).catch(() => { });
             }
         }, timeoutMs);
     })
         .catch((error) => {
         if (target.fileChooserInterception === interception) {
             target.fileChooserInterception = null;
+            // The enable may have reached the browser although its response did
+            // not (a cancelled site plugin abandons it): turn interception off,
+            // or the native file picker stays suppressed.
+            void rawCdp("Page.setInterceptFileChooserDialog", { enabled: false }, sessionId, CHOOSER_DISABLE_TIMEOUT_MS).catch(() => { });
         }
         rejectEvent(error);
         throw error;
@@ -9156,7 +9739,8 @@ async function enableOopifAutoAttach(sessionId, timeoutMs = responseTimeoutMs())
 function sharedSetupCommand(target, key, method, params, sessionId, timeoutMs, onSuccess) {
     let inflight = target[key];
     if (!inflight) {
-        inflight = rawCdp(method, params, sessionId).then(() => {
+        // Shared with later callers: not owned by a plugin that may be cancelled.
+        inflight = runAsSharedWork(() => rawCdp(method, params, sessionId)).then(() => {
             if (target.sessionId === sessionId)
                 onSuccess();
         });
@@ -9169,10 +9753,14 @@ function sharedSetupCommand(target, key, method, params, sessionId, timeoutMs, o
     }
     return waitForSharedCdpRequest(inflight, method, sessionId, timeoutMs);
 }
-/** Bound one caller's wait without cancelling the shared CDP request. */
+/**
+ * Bound one caller's wait without cancelling the shared CDP request. A
+ * cancelled site plugin also stops waiting: it may hold the native gate, and
+ * the request itself keeps running for the other callers.
+ */
 function waitForSharedCdpRequest(request, method, sessionId, timeoutMs) {
     const callerTimeoutMs = Math.max(1, timeoutMs);
-    return new Promise((resolve, reject) => {
+    const wait = new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
             // Mirror rawCdp's timeout: name a dialog if one is what stalled it.
             const dialog = DIALOG_SAFE_METHOD(method)
@@ -9184,14 +9772,22 @@ function waitForSharedCdpRequest(request, method, sessionId, timeoutMs) {
                 })
                 : new CdpRequestTimeoutError(method, callerTimeoutMs, sessionId));
         }, callerTimeoutMs);
+        const signal = ambientAbortSignal();
+        const stop = () => clearTimeout(timer);
+        signal?.addEventListener("abort", stop, { once: true });
+        const settle = () => {
+            stop();
+            signal?.removeEventListener("abort", stop);
+        };
         request.then(() => {
-            clearTimeout(timer);
+            settle();
             resolve();
         }, (error) => {
-            clearTimeout(timer);
+            settle();
             reject(error);
         });
     });
+    return abortableWait(wait);
 }
 function initializeAutoAttachedTarget(sessionId, waitingForDebugger) {
     // Invoke every initializer before awaiting any result. Chromium can pause an
@@ -9957,10 +10553,15 @@ const SCROLL_TARGET_FUNCTIONS = `
       }
     }
     if (best.visibleArea > 0) {
-      return {
+      const center = {
         x: (best.left + best.right) / 2,
         y: (best.top + best.bottom) / 2,
       };
+      // Only pointer-checked, automatic targets can select another point.
+      // Explicit offsets, forced actions and scroll-only calls stay unchanged.
+      return target.firstElementChild && typeof avoidNestedAction === "function"
+        ? avoidNestedAction(target, center, best)
+        : center;
     }
     return {
       x: (best.rect.left + best.rect.right) / 2,
@@ -10109,6 +10710,21 @@ const ENABLED_SCROLL_TARGET_HELPERS = `
   ${ACTION_TARGET_STATE_HELPERS}
   ${SCROLL_TARGET_FUNCTIONS}
 `;
+// A nested editor may share its ancestor's keyboard focus. Both ends of
+// the selection must still belong to the requested block.
+const EDIT_FOCUS_HELPER = `
+  function ownsEditingFocus(target) {
+    const root = target.getRootNode();
+    const active = root.activeElement;
+    // A native field inside an editing host owns its own selection.
+    if (!target.isContentEditable || target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA") return active === target;
+    if (!active?.isContentEditable || !active.contains(target)) return false;
+    const selection = root.getSelection?.() || target.ownerDocument.getSelection();
+    return Boolean(selection?.rangeCount &&
+      target.contains(selection.anchorNode) && target.contains(selection.focusNode));
+  }
+`;
 /** Editing semantics layered on top of the shared composed-tree traversal. */
 const EDIT_ACTION_TARGET_HELPERS = `
   ${COMPOSED_TREE_HELPERS}
@@ -10245,7 +10861,13 @@ const HIT_TARGET_HELPERS = `
   function interceptingElementAtPoint(target, point) {
     const hitElement = hitElementAtPoint(target, point);
     if (!hitElement) return document.documentElement;
-    if (isSameOrDescendant(hitElement, target)) return null;
+    if (isSameOrDescendant(hitElement, target)) {
+      for (let node = hitElement; node !== target; node = composedParent(node)) {
+        if (isExplicitInteractiveElement(node) && target.control !== node &&
+            !(target.isContentEditable && node.isContentEditable)) return node;
+      }
+      return null;
+    }
 
     if (isSameOrDescendant(target, hitElement) && isInteractiveElement(hitElement)) {
       return null;
@@ -10264,6 +10886,20 @@ const HIT_TARGET_HELPERS = `
     }
 
     return hitElement;
+  }
+  function avoidNestedAction(target, center, bounds) {
+    const nested = interceptingElementAtPoint(target, center);
+    if (!nested || !isSameOrDescendant(nested, target)) return center;
+    // A card's center may land on a separate button or link. Stay in the
+    // same visible fragment and require a hit on the card's own content.
+    const dx = (bounds.right - bounds.left) / 4;
+    const dy = (bounds.bottom - bounds.top) / 4;
+    for (const [x,y] of [[-dx,0],[dx,0],[0,-dy],[0,dy]]) {
+      const point = { x: center.x + x, y: center.y + y };
+      if (isSameOrDescendant(hitElementAtPoint(target, point), target) &&
+          !interceptingElementAtPoint(target, point)) return point;
+    }
+    return center; // The final hit check rejects the nested control.
   }
   function accessibleName(element) {
     const labelledBy = String(element?.getAttribute?.("aria-labelledby") || "")
@@ -10306,7 +10942,6 @@ const HIT_TARGET_HELPERS = `
   }
 `;
 
-let snapshotLocatorBatchSequence = 0;
 class ElementResolutionError extends Error {
     kind;
     constructor(message, kind) {
@@ -10701,159 +11336,6 @@ async function collectBackendNodeMatches(cdp, contexts, backendNodeId) {
     }
     return matches;
 }
-/**
- * Validate many native snapshot locators together. DOM locator counts are
- * queried once per execution context, matching nodes are described in
- * parallel, and one object group releases every temporary handle.
- */
-async function validateLocatorBackendNodes(cdp, sessionId, iframeSessions, candidates) {
-    const parsed = candidates
-        .map((candidate) => ({
-        candidate,
-        locator: parseLocator(candidate.locator),
-    }))
-        .filter((entry) => entry.locator);
-    const roleCandidates = parsed.filter((entry) => isRoleBackedLocator(entry.locator));
-    const domCandidates = parsed.filter((entry) => !isRoleBackedLocator(entry.locator));
-    const [roleMatches, domMatches] = await Promise.all([
-        validateRoleLocatorBackendNodes(cdp, sessionId, iframeSessions, roleCandidates),
-        validateDomLocatorBackendNodes(cdp, sessionId, iframeSessions, domCandidates),
-    ]);
-    return new Set([...roleMatches, ...domMatches]);
-}
-async function validateRoleLocatorBackendNodes(cdp, sessionId, iframeSessions, entries) {
-    const valid = new Set();
-    if (entries.length === 0)
-        return valid;
-    const available = (await Promise.all(pageContexts(sessionId, iframeSessions).map(async (context) => {
-        try {
-            const tree = await send(cdp, "Accessibility.getFullAXTree", context.frameId ? { frameId: context.frameId } : {}, context.sessionId);
-            return { context, tree };
-        }
-        catch {
-            // A detached frame must not discard locators from healthy contexts.
-            return undefined;
-        }
-    }))).filter((item) => item !== undefined);
-    for (const entry of entries) {
-        const roleLocator = entry.locator.kind === "nth" ? entry.locator.locator : entry.locator;
-        const rawMatches = available.flatMap(({ context, tree }) => (tree?.nodes || [])
-            .filter((node) => !node.ignored &&
-            normalizeRole(extractAxString(node.role)) === roleLocator.role &&
-            roleNameMatches(extractAxString(node.name), roleLocator.name, roleLocator.nameMode) &&
-            Number.isInteger(node.backendDOMNodeId))
-            .map((node) => ({
-            backendNodeId: node.backendDOMNodeId,
-            frameId: context.frameId,
-            sessionId: context.sessionId,
-        })));
-        const framedNodeKeys = new Set(rawMatches
-            .filter((match) => match.frameId)
-            .map((match) => `${match.sessionId}\u0000${match.backendNodeId}`));
-        const matches = rawMatches.filter((match) => match.frameId ||
-            !framedNodeKeys.has(`${match.sessionId}\u0000${match.backendNodeId}`));
-        const matched = entry.locator.kind === "nth"
-            ? selectNthMatch(matches, entry.locator.index)
-            : matches.length === 1
-                ? matches[0]
-                : undefined;
-        if (matched &&
-            matched.backendNodeId === entry.candidate.backendNodeId &&
-            locatorContextMatchesCandidate(matched, entry.candidate, sessionId, iframeSessions)) {
-            valid.add(entry.candidate.index);
-        }
-    }
-    return valid;
-}
-async function validateDomLocatorBackendNodes(cdp, sessionId, iframeSessions, entries) {
-    const valid = new Set();
-    if (entries.length === 0)
-        return valid;
-    const candidateContexts = await availableRuntimePageContexts(cdp, sessionId, iframeSessions);
-    const countedContexts = (await Promise.all(candidateContexts.map(async (context) => {
-        try {
-            const result = await evaluateInContext(cdp, context, buildBatchLocatorCountJs(entries.map((entry) => entry.locator)), true);
-            const counts = result.result?.value;
-            if (result.exceptionDetails ||
-                !Array.isArray(counts) ||
-                counts.length !== entries.length ||
-                counts.some((count) => !Number.isInteger(count) || count < -1)) {
-                return undefined;
-            }
-            return { context, counts };
-        }
-        catch {
-            // Count failures are scoped to the frame that disappeared.
-            return undefined;
-        }
-    }))).filter((item) => item !== undefined);
-    const contexts = countedContexts.map(({ context }) => context);
-    const countsByContext = countedContexts.map(({ counts }) => counts);
-    const contextForEntry = entries.map((_, entryIndex) => {
-        let total = 0;
-        let matchedContext = -1;
-        for (let contextIndex = 0; contextIndex < contexts.length; contextIndex++) {
-            const count = countsByContext[contextIndex][entryIndex];
-            if (count < 0)
-                return -1;
-            total += count;
-            if (count === 1)
-                matchedContext = contextIndex;
-        }
-        return total === 1 ? matchedContext : -1;
-    });
-    const objectGroup = `ego-browser-snapshot-locators-${++snapshotLocatorBatchSequence}`;
-    const usedSessions = new Set();
-    try {
-        const resolved = (await Promise.all(contexts.map(async (context, contextIndex) => {
-            const localEntries = entries
-                .map((entry, entryIndex) => ({ entry, entryIndex }))
-                .filter(({ entryIndex }) => contextForEntry[entryIndex] === contextIndex);
-            if (localEntries.length === 0)
-                return [];
-            usedSessions.add(context.sessionId);
-            try {
-                const evaluated = await evaluateInContext(cdp, context, buildBatchLocatorObjectsJs(localEntries.map(({ entry }) => entry.locator)), false, objectGroup);
-                const batchObjectId = evaluated.result?.objectId;
-                if (!batchObjectId || evaluated.exceptionDetails)
-                    return [];
-                const properties = await send(cdp, "Runtime.getProperties", { objectId: batchObjectId, ownProperties: true }, context.sessionId);
-                return localEntries.flatMap(({ entry }, localIndex) => {
-                    const property = (properties.result || []).find((candidate) => candidate.name === String(localIndex));
-                    const objectId = property?.value?.objectId;
-                    return objectId ? [{ entry, context, objectId }] : [];
-                });
-            }
-            catch {
-                return [];
-            }
-        }))).flat();
-        await Promise.all(resolved.map(async ({ entry, context, objectId }) => {
-            try {
-                const described = await send(cdp, "DOM.describeNode", { objectId, depth: 0 }, context.sessionId);
-                if (described?.node?.backendNodeId === entry.candidate.backendNodeId &&
-                    locatorContextMatchesCandidate(context, entry.candidate, sessionId, iframeSessions)) {
-                    valid.add(entry.candidate.index);
-                }
-            }
-            catch {
-                // A stale node is unsafe to advertise as a stable locator.
-            }
-        }));
-    }
-    finally {
-        await Promise.all([...usedSessions].map((candidateSessionId) => send(cdp, "Runtime.releaseObjectGroup", { objectGroup }, candidateSessionId).catch(() => { })));
-    }
-    return valid;
-}
-function locatorContextMatchesCandidate(context, candidate, pageSessionId, iframeSessions) {
-    if (!candidate.frameId)
-        return true;
-    const expectedSessionId = resolveFrameSession(candidate.frameId, pageSessionId, iframeSessions);
-    const expectedFrameId = expectedSessionId === pageSessionId ? candidate.frameId : undefined;
-    return (context.sessionId === expectedSessionId &&
-        context.frameId === expectedFrameId);
-}
 async function resolveRawSelectorObjectId(cdp, contexts, selector, { strictGlobal = false, actionability = undefined, } = {}) {
     const match = await findUniqueRawSelectorContext(cdp, contexts, selector, {
         strictGlobal,
@@ -11015,10 +11497,6 @@ function pageContexts(sessionId, iframeSessions) {
 async function runtimePageContexts(cdp, sessionId, iframeSessions) {
     const contexts = pageContexts(sessionId, iframeSessions);
     return Promise.all(contexts.map((context) => runtimePageContext(cdp, context)));
-}
-async function availableRuntimePageContexts(cdp, sessionId, iframeSessions) {
-    const settled = await Promise.allSettled(pageContexts(sessionId, iframeSessions).map((context) => runtimePageContext(cdp, context)));
-    return settled.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
 }
 async function runtimePageContext(cdp, context) {
     if (!context.frameId)
@@ -11654,26 +12132,6 @@ function buildLocatorCountJs(locator) {
         return `(() => ${hrefElementsJs(locator.href)}.length)()`;
     }
     return `(() => ${buildLocatorElementsJs(locator)}.length)()`;
-}
-function buildBatchLocatorCountJs(locators) {
-    const queries = locators
-        .map((locator) => `() => Array.from(${buildLocatorElementsJs(locator)} || []).length`)
-        .join(",\n");
-    return `(() => {
-            const queries = [${queries}];
-            return queries.map((query) => {
-              try {
-                return query();
-              } catch {
-                return -1;
-              }
-            });
-          })()`;
-}
-function buildBatchLocatorObjectsJs(locators) {
-    return `(() => [${locators
-        .map((locator) => buildLocatorFindJs(locator))
-        .join(",\n")}])()`;
 }
 function buildLocatorElementsJs(locator) {
     if (locator.kind === "css") {
@@ -12530,289 +12988,27 @@ async function resolveAndCall(selectorOrRef, functionDeclaration, args = []) {
     });
 }
 
-/**
- * Remove redundant native snapshot wrappers without changing semantic nodes.
- *
- * Native output uses two-space indentation as its tree encoding. If an older
- * runtime returns another shape, leave it untouched instead of risking a
- * lossy rewrite.
- */
-function compactSnapshotContent(content) {
-    if (typeof content !== "string" || content.length === 0)
-        return content;
-    const newline = content.includes("\r\n") ? "\r\n" : "\n";
-    const trailingNewline = content.endsWith(newline);
-    const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
-    const rootIndex = lines.findIndex((line) => line.trim() === "root");
-    if (rootIndex < 0)
-        return content;
-    const roots = [];
-    const stack = [];
-    for (const line of lines.slice(rootIndex)) {
-        const indent = line.length - line.trimStart().length;
-        if (indent % 2 !== 0)
-            return content;
-        const node = { text: line.trim(), children: [] };
-        while (stack.length && stack.at(-1).indent >= indent)
-            stack.pop();
-        if (stack.length)
-            stack.at(-1).node.children.push(node);
-        else
-            roots.push(node);
-        stack.push({ indent, node });
-    }
-    const compacted = roots.flatMap(compactSnapshotNode);
-    const rendered = [
-        ...lines.slice(0, rootIndex),
-        ...renderSnapshotTree(compacted),
-    ].join(newline);
-    return rendered + (trailingNewline ? newline : "");
-}
-/** Compact textual content and omit native locator status sentinels. */
-function compactSnapshotResult(result) {
-    if (!result || typeof result !== "object")
-        return result;
-    if (typeof result.content === "string") {
-        result.content = compactSnapshotContent(result.content);
-    }
-    for (const ref of result.refs || []) {
-        if (ref.loc === "unstable" || ref.loc === "ambiguous")
-            delete ref.loc;
-    }
-    return result;
-}
-function compactSnapshotNode(node) {
-    const text = omitUnusableLocatorStatus(node.text);
-    const children = node.children.flatMap(compactSnapshotNode);
-    if (isEmptySnapshotText(text))
-        return [];
-    if (text === "container" && children.length === 0)
-        return [];
-    if (text === "container" && children.length === 1)
-        return children;
-    return [{ text, children }];
-}
-function omitUnusableLocatorStatus(text) {
-    const metadataIndex = findSnapshotMetadataStart(text);
-    if (metadataIndex < 0)
-        return text;
-    const metadata = text.slice(metadataIndex);
-    if (!metadata.endsWith("]"))
-        return text;
-    const compacted = metadata.replace(/^(\[ref=[^,\]]+),\s*loc=(?:unstable|ambiguous)(?=,|\])/, "$1");
-    return compacted === metadata
-        ? text
-        : `${text.slice(0, metadataIndex)}${compacted}`;
-}
-/**
- * Read the ref id a snapshot line advertises. Quote-aware, so a `[ref=` that
- * appears inside an accessible name is never mistaken for the line's metadata.
- */
-function snapshotLineRefId(line) {
-    const metadataIndex = findSnapshotMetadataStart(line);
-    if (metadataIndex < 0)
-        return undefined;
-    const match = line.slice(metadataIndex).match(/^\[ref=([^,\]]+)/);
-    return match ? match[1] : undefined;
-}
-/** Rewrite only ref metadata, never quoted names or locator values. */
-function rewriteSnapshotRefIds(content, refIds) {
-    return content.replace(/[^\r\n]+/g, (line) => {
-        const start = findSnapshotMetadataStart(line);
-        if (start < 0)
-            return line;
-        return (line.slice(0, start) +
-            line
-                .slice(start)
-                .replace(/^\[ref=([^,\]]+)/, (metadata, refId) => refIds.has(refId) ? `[ref=${refIds.get(refId)}` : metadata));
-    });
-}
-function findSnapshotMetadataStart(text) {
-    let quoted = false;
-    let escaped = false;
-    for (let index = 0; index < text.length; index += 1) {
-        const character = text[index];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (quoted && character === "\\") {
-            escaped = true;
-            continue;
-        }
-        if (character === '"') {
-            quoted = !quoted;
-            continue;
-        }
-        if (!quoted &&
-            text.startsWith("[ref=", index) &&
-            (index === 0 || /\s/.test(text[index - 1]))) {
-            return index;
-        }
-    }
-    return -1;
-}
-function isEmptySnapshotText(text) {
-    if (text === "text")
-        return true;
-    const match = text.match(/^text\s+("(?:\\.|[^"\\])*")$/);
-    if (!match)
-        return false;
-    try {
-        const value = JSON.parse(match[1]);
-        return (typeof value === "string" && value.replace(/[\s\p{Cf}]/gu, "") === "");
-    }
-    catch {
-        return false;
-    }
-}
-function renderSnapshotTree(nodes, depth = 0, output = []) {
-    for (const node of nodes) {
-        output.push(`${"  ".repeat(depth)}${node.text}`);
-        renderSnapshotTree(node.children, depth + 1, output);
-    }
-    return output;
-}
-/**
- * Preserve native frame provenance for the Page API. Stable locators are
- * passed through as advertised: the browser prints a locator only when it
- * matches exactly the node that produced it.
- */
-async function preparePageSnapshotResult(services, pageSessionId, iframeSessions, result, rootContext = {}) {
-    const adapter = {
-        sendRaw: (method, params = {}, sessionId) => services.cdp(method, params, sessionId),
-    };
-    const refs = result?.refs || [];
-    const descendantRefIds = typeof result?.content === "string"
-        ? iframeDescendantRefIds(result.content)
-        : new Set();
-    await backfillSnapshotFrameIds(adapter, pageSessionId, iframeSessions, result, descendantRefIds);
-    for (const ref of refs) {
-        const refId = ref.refId ?? ref.backendNodeId;
-        if (ref.frameId) {
-            ref.frameProvenance = "frame";
-        }
-        else if (refId !== undefined && descendantRefIds.has(String(refId))) {
-            ref.frameProvenance = "unknown";
-        }
-        else if (rootContext.frameId) {
-            ref.frameId = rootContext.frameId;
-            ref.frameProvenance = "frame";
-        }
-        else {
-            // A subtree root with frame provenance always carries a frameId, so the
-            // remaining cases are a page-owned root or one whose frame is unknown.
-            ref.frameProvenance = rootContext.frameProvenance ?? "page";
-        }
-    }
-    return result;
-}
-async function backfillSnapshotFrameIds(cdp, pageSessionId, iframeSessions, result, descendantRefIds) {
-    if (iframeSessions.size === 0 || typeof result.content !== "string")
-        return;
-    const missing = (result.refs || []).filter((ref) => {
-        const refId = ref.refId ?? ref.backendNodeId;
-        return (!ref.frameId && refId !== undefined && descendantRefIds.has(String(refId)));
-    });
-    if (missing.length === 0)
-        return;
-    const frameIds = [...iframeSessions.keys()];
-    // One frame admits no ambiguity to resolve, and the refs that most need a
-    // frame here are the ones with no usable locator to validate against.
-    if (frameIds.length === 1) {
-        for (const ref of missing)
-            ref.frameId = frameIds[0];
-        return;
-    }
-    const owners = new Map();
-    const candidates = [];
-    for (const ref of missing) {
-        const base = snapshotLocatorCandidates([ref])[0];
-        if (!base)
-            continue;
-        for (const frameId of frameIds) {
-            const index = candidates.length;
-            candidates.push({ ...base, index, frameId });
-            owners.set(index, { frameId, ref });
-        }
-    }
-    const valid = await validateLocatorBackendNodes(cdp, pageSessionId, iframeSessions, candidates);
-    const matches = new Map();
-    for (const index of valid) {
-        const owner = owners.get(index);
-        if (!owner)
-            continue;
-        const frameMatches = matches.get(owner.ref) ?? new Set();
-        frameMatches.add(owner.frameId);
-        matches.set(owner.ref, frameMatches);
-    }
-    for (const [ref, frameMatches] of matches) {
-        if (frameMatches.size === 1)
-            ref.frameId = [...frameMatches][0];
-    }
-}
-function iframeDescendantRefIds(content) {
-    const refs = new Set();
-    let iframeIndent;
-    let frameRootIndent;
-    for (const line of content.split(/\r?\n/)) {
-        const text = line.trim();
-        if (!text)
-            continue;
-        const indent = line.length - line.trimStart().length;
-        const startsIframe = /^iframe(?:\s|$)/.test(text);
-        if (iframeIndent === undefined) {
-            if (startsIframe)
-                iframeIndent = indent;
-            continue;
-        }
-        if (frameRootIndent === undefined) {
-            if (/^root(?:\s|$)/.test(text) && indent >= iframeIndent) {
-                frameRootIndent = indent;
-            }
-            else if (indent <= iframeIndent) {
-                iframeIndent = startsIframe ? indent : undefined;
-            }
-            continue;
-        }
-        if (indent <= frameRootIndent) {
-            iframeIndent = startsIframe ? indent : undefined;
-            frameRootIndent = undefined;
-            continue;
-        }
-        const refId = snapshotLineRefId(line);
-        if (refId !== undefined)
-            refs.add(refId);
-    }
-    return refs;
-}
-function snapshotLocatorCandidates(refs) {
-    return refs.flatMap((ref, index) => {
-        if (!Number.isInteger(ref.backendNodeId) ||
-            typeof ref.loc !== "string" ||
-            ref.loc.length === 0 ||
-            ref.loc === "unstable" ||
-            ref.loc === "ambiguous") {
-            return [];
-        }
-        return [
-            {
-                index,
-                locator: ref.loc.startsWith("loc=") ? ref.loc : `loc=${ref.loc}`,
-                backendNodeId: ref.backendNodeId,
-                ...(ref.frameId ? { frameId: ref.frameId } : {}),
-            },
-        ];
-    });
-}
-
 async function drainEvents() {
     const sessionId = isBrowserRuntime() ? await ensureSession() : undefined;
     return drainBrowserEvents(sessionId);
 }
+async function captureSnapshot(options = {}, page) {
+    const request = page
+        ? {
+            ...options,
+            ...page,
+            deferRefText: true,
+            ...(options.scope === "only_within_viewport"
+                ? { includeViewportHint: true }
+                : {}),
+        }
+        : options;
+    return invokeEgo("snapshot", () => browserEgo().snapshot(request));
+}
 async function snapshot(options = {}) {
-    const result = await invokeEgo("snapshot", () => browserEgo().snapshot(options));
-    compactSnapshotResult(result);
+    const result = await captureSnapshot(options);
+    // Only v1 publishes native ids. A Page subtree can reuse those ids for
+    // unrelated nodes before its own registry assigns the public refs.
     browserSnapshotRefsToRefMap(browserRefMap, result.refs || []);
     return result;
 }
@@ -12934,6 +13130,7 @@ var observe = /*#__PURE__*/Object.freeze({
     __proto__: null,
     captureScreenshot: captureScreenshot,
     captureScreenshotForSession: captureScreenshotForSession,
+    captureSnapshot: captureSnapshot,
     drainEvents: drainEvents,
     elementCenter: elementCenter,
     snapshot: snapshot,
@@ -13092,7 +13289,7 @@ async function dragMouse(points, options = {}) {
 function inputEventDelay$1(ms = INPUT_EVENT_DELAY_MS$2) {
     if (!(ms > 0))
         return Promise.resolve();
-    return new Promise((resolve) => setTimeout(resolve, ms));
+    return abortableSleep(ms);
 }
 /**
  * Resolve the click point and install the trusted-click probe before any
@@ -13530,7 +13727,7 @@ async function scrollToBottomUntil(condition = null, options = {}) {
         }
         await scrollBy(step);
         if (waitSeconds > 0) {
-            await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+            await abortableSleep(waitSeconds * 1000);
         }
         state = await scrollState();
         stalls = state.y === previousY ? stalls + 1 : 0;
@@ -13952,7 +14149,7 @@ const defaultKeyboardServices = {
         const response = await browserCdp(method, params, sessionId, timeoutMs);
         return response?.result || {};
     },
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    sleep: abortableSleep,
     get platform() {
         return state.platform;
     },
@@ -15504,6 +15701,8 @@ async function clickInPage(services, sessionId, refMap, selector, options = {}, 
             if (!target.frameId || count > 1) {
                 await assertClickTargetActionable(services, target.sessionId, target.objectId, point.local, { hitTest: !options.force && !target.frameId });
             }
+            if (services.recheckRow)
+                await services.recheckRow();
             await dispatchMouseEvent(services, target.sessionId, {
                 type: "mousePressed",
                 x: point.x,
@@ -15620,6 +15819,10 @@ async function fillInPage(services, sessionId, refMap, selector, value, options 
       return details;
     }`;
         const prepare = async () => {
+            // Date, range and other direct inputs write during preparation itself.
+            // Scrolling or retry activation may have recycled the row.
+            if (services.recheckRow)
+                await services.recheckRow();
             const preparation = await services.cdp("Runtime.callFunctionOn", {
                 functionDeclaration: preparationSource,
                 objectId: actionObjectId,
@@ -15640,7 +15843,9 @@ async function fillInPage(services, sessionId, refMap, selector, value, options 
         if (status !== "needsinput") {
             throw new Error("page.fill received an invalid preparation result");
         }
-        await assertElementEnabled(services, resolved.sessionId, actionObjectId, "page.fill");
+        await assertFillTarget(services, resolved.sessionId, actionObjectId, "input");
+        if (services.recheckRow)
+            await services.recheckRow();
         await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
         let outcome = await verifyFillOutcome(services, resolved.sessionId, actionObjectId, String(result?.before ?? ""), value, clearFirst);
         if (fillOutcomeAccepted(outcome)) {
@@ -15662,7 +15867,9 @@ async function fillInPage(services, sessionId, refMap, selector, value, options 
             if (result?.status !== "needsinput") {
                 throw new Error("page.fill received an invalid preparation result");
             }
-            await assertElementEnabled(services, resolved.sessionId, actionObjectId, "page.fill");
+            await assertFillTarget(services, resolved.sessionId, actionObjectId, "input");
+            if (services.recheckRow)
+                await services.recheckRow();
             await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
             outcome = await verifyFillOutcome(services, resolved.sessionId, actionObjectId, String(result?.before ?? ""), value, clearFirst);
             if (fillOutcomeAccepted(outcome)) {
@@ -15683,20 +15890,23 @@ async function resolveFillActionTarget(services, sessionId, objectId) {
     const source = `function resolveFillTargetForAction() {
     ${EDIT_ACTION_TARGET_HELPERS}
     const tag = String(this.tagName || "").toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || isExplicitContentEditable(this)) {
-      return this;
-    }
-    const editingHost = nearestComposedAncestor(this, isExplicitContentEditable);
-    if (editingHost) return editingHost;
+    if (tag === "INPUT" || tag === "TEXTAREA") return this;
+    // A cell may inherit editing from the entire document. Keep walking up
+    // from formatting spans, but never select a range beyond that cell.
+    const isCell = e => e.tagName === "TD" || e.tagName === "TH";
+    const boundary = e => isCell(e) || isExplicitContentEditable(e);
+    const host = boundary(this) ? this : nearestComposedAncestor(this, boundary);
+    if (host && !isCell(host)) return host;
+    const root = host && this.isContentEditable ? host : this;
     const candidates = composedDescendantMatches(
-      this,
+      root,
       isFillableActionTarget,
       true,
     );
     if (candidates.length > 1) {
       throw new TypeError("page.fill selected an element with multiple fillable targets");
     }
-    return candidates[0] || this;
+    return candidates[0] || root;
   }`;
     const response = await services.cdp("Runtime.callFunctionOn", {
         functionDeclaration: source,
@@ -15720,6 +15930,7 @@ async function focusInPage(services, sessionId, refMap, selector, iframeSessions
     const source = `function focusElementForAction() {
     if (!this.isConnected) return { error: "element is not connected" };
     ${EDIT_ACTION_TARGET_HELPERS}
+    ${EDIT_FOCUS_HELPER}
     const deepActiveElement = () => {
       let active = this.ownerDocument.activeElement;
       while (active?.shadowRoot?.activeElement) {
@@ -15751,6 +15962,13 @@ async function focusInPage(services, sessionId, refMap, selector, iframeSessions
     };
 
     const direct = tryFocus(this, null);
+    if (isExplicitContentEditable(this) && this.isContentEditable) {
+      if (ownsEditingFocus(this)) return { focused: true };
+      return {
+        error: "the insertion point is outside the requested editor; click the intended block",
+        details: details()
+      };
+    }
     if (direct) return direct;
 
     let ancestor = composedParent(this);
@@ -15954,7 +16172,7 @@ async function clickResolvedElement(services, sessionId, objectId, frameId, page
         buttons: 0,
         modifiers: 0,
     });
-    await assertElementEnabled(services, sessionId, objectId, "page.fill");
+    await assertFillTarget(services, sessionId, objectId, "click");
     if (frameId) {
         await dispatchMouseEvent(services, sessionId, {
             type: "mouseMoved",
@@ -15965,6 +16183,8 @@ async function clickResolvedElement(services, sessionId, objectId, frameId, page
             modifiers: 0,
         });
     }
+    if (services.recheckRow)
+        await services.recheckRow();
     await dispatchMouseEvent(services, sessionId, {
         type: "mousePressed",
         x: point.x,
@@ -16623,13 +16843,17 @@ async function assertElementReceivesPointerEvents(services, sessionId, objectId,
         throw new ElementResolutionError(`page.click failed: ${result.error}`, "transient");
     }
 }
-async function assertElementEnabled(services, sessionId, objectId, actionName) {
+async function assertFillTarget(services, sessionId, objectId, stage) {
     const expression = `function() {
     ${ACTION_TARGET_STATE_HELPERS}
+    ${EDIT_FOCUS_HELPER}
     if (!this.isConnected) return { error: "element is not connected" };
-    return isActionTargetDisabled(this)
-      ? { error: "element is disabled" }
-      : { ok: true };
+    if (isActionTargetDisabled(this)) return { error: "element is disabled" };
+    if (${stage === "input"} && !ownsEditingFocus(this)) return {
+      error: "focus or selection is outside the requested field; click the intended field",
+      lostFocus: true
+    };
+    return { ok: true };
   }`;
     const response = await services.cdp("Runtime.callFunctionOn", {
         functionDeclaration: expression,
@@ -16639,7 +16863,7 @@ async function assertElementEnabled(services, sessionId, objectId, actionName) {
     }, sessionId);
     const result = runtimeValue(response, expression);
     if (typeof result?.error === "string") {
-        throw new ElementResolutionError(`${actionName} failed: ${result.error}`, "transient");
+        throw new ElementResolutionError(`page.fill failed: ${result.error}`, result.lostFocus ? "permanent" : "transient");
     }
 }
 function fillPreparationError(message) {
@@ -16881,7 +17105,11 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
     // Decide synchronously whether this waiter was the last one, and send the
     // reset in the same tick, so a `ready()` that follows in this process always
     // sends its setting after the reset.
-    const restoreBehavior = async () => {
+    // Runs outside a cancelled site plugin's context: the restore is
+    // housekeeping for every task space, and its bookkeeping is cleared here,
+    // so a rejected reset could not be retried later.
+    const restoreBehavior = () => runWithoutAbortSignal(restoreBehaviorNow);
+    const restoreBehaviorNow = async () => {
         const sessions = [...configuredSessions];
         configuredSessions.clear();
         if (!releaseSharedBehavior(token))
@@ -16902,18 +17130,25 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
             .cdp("Page.setDownloadBehavior", { behavior: "allowAndName", downloadPath: downloadDirectory() }, session, 1_000)
             .catch(() => { });
     };
-    const finish = async (result) => {
+    // The teardown in progress (finish, dispose or the start timeout). A later
+    // dispose() awaits it, so a caller that disposes knows the Page is free and
+    // the download behavior restored once its call returns.
+    let teardown;
+    const finish = (result) => {
         if (settled)
-            return;
+            return teardown ?? Promise.resolve();
         settled = true;
         clearTimeout(timer);
         if (filePollTimer)
             clearTimeout(filePollTimer);
         unsubscribe();
         activeInterceptions.delete(disposeSynchronously);
-        await restoreBehavior();
-        activeDownloadTargets.delete(targetId);
-        resolveCompletion(result);
+        teardown = (async () => {
+            await restoreBehavior();
+            activeDownloadTargets.delete(targetId);
+            resolveCompletion(result);
+        })();
+        return teardown;
     };
     // Chromium writes `<guid>.crdownload` and renames it to `<guid>` once the
     // download completes, so the final name appearing is the completion signal
@@ -16979,25 +17214,30 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
             clearTimeout(filePollTimer);
         unsubscribe();
         activeDownloadTargets.delete(targetId);
-        void restoreBehavior();
+        teardown = restoreBehavior();
+        void teardown.catch(() => { });
         rejectEvent(new Error("download waiter was disposed"));
         resolveCompletion({ failure: "download waiter was disposed" });
     };
     activeInterceptions.add(disposeSynchronously);
+    // A cancelled site plugin must not leave the Page waiting for a download or
+    // the shared download behavior changed.
+    const unregister = onAmbientCleanup(() => interception.dispose(new Error("the site plugin was cancelled")));
+    void completion.then(unregister);
     const timer = setTimeout(() => {
         if (guid || disposed || settled)
             return;
         disposed = true;
         unsubscribe();
         activeInterceptions.delete(disposeSynchronously);
-        void (async () => {
+        teardown = (async () => {
             await restoreBehavior();
             activeDownloadTargets.delete(targetId);
             rejectEvent(new Error(`page.waitForEvent("download") timed out after ${timeoutMs}ms`));
             resolveCompletion({ failure: "download did not start" });
         })();
     }, timeoutMs);
-    return {
+    const interception = {
         async ready(sessionId) {
             if (disposed || settled) {
                 throw new Error("download waiter is no longer active");
@@ -17010,21 +17250,25 @@ function preparePageDownload(services, targetId, { timeoutMs }) {
             await services.cdp("Page.setDownloadBehavior", { behavior: "allowAndName", downloadPath }, sessionId);
         },
         event,
-        async dispose(reason = new Error("download waiter was disposed")) {
+        dispose(reason = new Error("download waiter was disposed")) {
             if (disposed || settled)
-                return;
+                return teardown ?? Promise.resolve();
             disposed = true;
             clearTimeout(timer);
             if (filePollTimer)
                 clearTimeout(filePollTimer);
             unsubscribe();
             activeInterceptions.delete(disposeSynchronously);
-            await restoreBehavior();
-            activeDownloadTargets.delete(targetId);
-            rejectEvent(reason);
-            resolveCompletion({ failure: reason.message });
+            teardown = (async () => {
+                await restoreBehavior();
+                activeDownloadTargets.delete(targetId);
+                rejectEvent(reason);
+                resolveCompletion({ failure: reason.message });
+            })();
+            return teardown;
         },
     };
+    return interception;
 }
 class PageDownloadArtifact {
     url;
@@ -17243,6 +17487,8 @@ class PageKeyboardController {
     #runObserved;
     #pressedCodes = new Set();
     #pressedModifiers = new Set();
+    /** Unregisters the cancellation reset of each pressed key's owner. */
+    #pendingResets = new Map();
     constructor(services, run, runObserved = run) {
         this.#services = services;
         this.#run = run;
@@ -17330,6 +17576,7 @@ class PageKeyboardController {
         });
     }
     async #down(sessionId, input) {
+        throwIfAmbientAborted();
         const keyName = resolveSmartModifier(input, this.#services.platform);
         const definition = keyDefinitionForString(keyName, this.#pressedModifiers.has("Shift"));
         const autoRepeat = this.#pressedCodes.has(definition.code);
@@ -17337,6 +17584,16 @@ class PageKeyboardController {
         if (isModifier(definition.key)) {
             this.#pressedModifiers.add(definition.key);
         }
+        // Forget only this key if its (plugin) owner is cancelled; keys the
+        // caller holds stay recorded.
+        this.#pendingResets.get(definition.code)?.();
+        this.#pendingResets.set(definition.code, onAmbientInputPressed(() => {
+            this.#pendingResets.delete(definition.code);
+            this.#pressedCodes.delete(definition.code);
+            if (isModifier(definition.key)) {
+                this.#pressedModifiers.delete(definition.key);
+            }
+        }));
         const text = keyText(definition, this.#pressedModifiers);
         const commands = editingCommands(definition.code, this.#pressedModifiers, this.#services.platform);
         await dispatchKey(this.#services, sessionId, {
@@ -17354,12 +17611,18 @@ class PageKeyboardController {
         });
     }
     async #up(sessionId, input) {
+        // A cancelled plugin's key was already released by its cleanup; its own
+        // late key-up must not touch state (or input) the Agent may own by now.
+        if (ambientAbortSignal()?.aborted)
+            return;
         const keyName = resolveSmartModifier(input, this.#services.platform);
         const definition = keyDefinitionForString(keyName, this.#pressedModifiers.has("Shift"));
         if (isModifier(definition.key)) {
             this.#pressedModifiers.delete(definition.key);
         }
         this.#pressedCodes.delete(definition.code);
+        this.#pendingResets.get(definition.code)?.();
+        this.#pendingResets.delete(definition.code);
         await dispatchKey(this.#services, sessionId, {
             type: "keyUp",
             modifiers: this.modifierMask(),
@@ -18649,7 +18912,23 @@ class NativeOperationGate {
             throw new TypeError("withPage requires an operation function");
         }
         const inPage = async () => {
-            const sessionId = await this.#services.ensureSession(page.targetId, options.sessionTimeoutMs);
+            let sessionId;
+            try {
+                sessionId = await this.#services.ensureSession(page.targetId, options.sessionTimeoutMs);
+            }
+            catch (error) {
+                // A cancelled plugin stops waiting for the session, but the shared
+                // attachment goes on sending setup commands (Page.enable, ...) to
+                // this space's Page: keep the space selected until it ends.
+                if (ambientAbortSignal()?.aborted) {
+                    const pending = this.#services.sessionAttachInProgress?.(page.targetId);
+                    const lease = this.#ownership.getStore()?.lease;
+                    if (pending && lease)
+                        this.#holdUntil(lease, pending);
+                }
+                throw error;
+            }
+            throwIfAmbientAborted();
             return operation({
                 spaceId: page.spaceId,
                 targetId: page.targetId,
@@ -18667,6 +18946,11 @@ class NativeOperationGate {
      * the lease. Nested callers must await same-space work in order; Promise.all
      * here would issue concurrent native requests on purpose.
      */
+    /** Space of the operation running now, if any. */
+    currentSpaceId() {
+        const ownership = this.#ownership.getStore();
+        return ownership?.active ? ownership.spaceId : undefined;
+    }
     #nested(spaceId) {
         const ownership = this.#ownership.getStore();
         if (!ownership?.active)
@@ -18677,12 +18961,36 @@ class NativeOperationGate {
         return Promise.resolve();
     }
     async #runInSpace(spaceId, targetId, options, operation) {
-        const lease = await this.#acquire(spaceId, options.mode ?? "exclusive", targetId, options.signal);
+        // Code running under an ambient abort signal (a site plugin) gives up
+        // queued operations when it is cancelled, before they reach the browser.
+        const ambient = ambientAbortSignal();
+        const signal = ambient && options.signal
+            ? AbortSignal.any([options.signal, ambient])
+            : (ambient ?? options.signal);
+        const lease = await this.#acquire(spaceId, options.mode ?? "exclusive", targetId, signal);
+        let releaseWhenSelected = false;
         try {
-            await lease.ready;
-            const acquired = { spaceId, active: true };
+            // Selection may stall; a cancelled plugin stops waiting for it, but the
+            // lease stays held until the selection settles, so a late selection
+            // cannot switch the space under the next holder's operation.
+            try {
+                await untilAmbientAbort(lease.ready);
+            }
+            catch (error) {
+                if (ambientAbortSignal()?.aborted)
+                    releaseWhenSelected = true;
+                throw error;
+            }
+            // Selecting the space can take a while; a plugin cancelled meanwhile
+            // must not start its operation now.
+            throwIfAmbientAborted();
+            const acquired = { spaceId, active: true, lease };
             return await this.#ownership.run(acquired, async () => {
                 try {
+                    // The lease is held until the operation settles, so its state
+                    // changes (ledger writes, page creation) keep their order. A
+                    // cancelled plugin's operation settles quickly: its pending CDP
+                    // requests are abandoned on cancellation (see rawCdp()).
                     return await operation();
                 }
                 finally {
@@ -18694,7 +19002,13 @@ class NativeOperationGate {
             });
         }
         finally {
-            this.#release(lease, targetId);
+            if (releaseWhenSelected) {
+                const release = () => this.#release(lease, targetId);
+                lease.ready.then(release, release);
+            }
+            else {
+                this.#release(lease, targetId);
+            }
         }
     }
     #acquire(spaceId, mode, targetId, signal) {
@@ -18738,7 +19052,9 @@ class NativeOperationGate {
     }
     #join(spaceId, mode, targetId) {
         if (!this.#lease) {
-            const ready = Promise.resolve().then(() => this.#services.selectSpace(spaceId));
+            // Selection serves the next holder, which may not be cancelled even if
+            // the holder releasing the lease (a timed-out plugin) is.
+            const ready = Promise.resolve().then(() => runAsSharedWork(() => this.#services.selectSpace(spaceId)));
             // Each holder awaits `ready` itself; this only keeps a failed selection
             // from also surfacing as an unhandled rejection.
             ready.catch(() => { });
@@ -18750,6 +19066,15 @@ class NativeOperationGate {
             lease.busyPages.set(targetId, (lease.busyPages.get(targetId) ?? 0) + 1);
         }
         return lease;
+    }
+    /**
+     * Keep `lease`, and so its selected space, until `work` settles. Other
+     * work in the same space still joins it as usual.
+     */
+    #holdUntil(lease, work) {
+        lease.holders += 1;
+        const release = () => this.#release(lease, undefined);
+        work.then(release, release);
     }
     #release(lease, targetId) {
         lease.holders -= 1;
@@ -18794,7 +19119,33 @@ const defaultGate$1 = new NativeOperationGate({
         await invokeEgo("withSpace", () => ego.useTaskSpace(spaceId));
     },
     ensureSession,
+    sessionAttachInProgress,
 });
+setGateSpaceProvider(() => defaultGate$1.currentSpaceId());
+function untilAmbientAbort(work) {
+    const signal = ambientAbortSignal();
+    const promise = Promise.resolve(work);
+    if (!signal)
+        return promise;
+    if (signal.aborted) {
+        promise.catch(() => { });
+        return Promise.reject(signal.reason);
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            promise.catch(() => { });
+            reject(signal.reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then((value) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+        }, (error) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(error);
+        });
+    });
+}
 function withSpace(spaceId, operation, options = {}) {
     return defaultGate$1.withSpace(spaceId, operation, options);
 }
@@ -18808,42 +19159,66 @@ const MAX_SUPERSEDED_REFS_PER_TARGET = 500;
 class PageRefRegistry {
     #targets = new Map();
     #states = new Map();
+    #source;
     forTarget(targetId) {
         assertTargetId$1(targetId);
-        let refs = this.#targets.get(targetId);
-        if (!refs) {
-            refs = new RefMap({ allowFallback: false });
-            this.#targets.set(targetId, refs);
-        }
-        return refs;
+        return this.#targets.get(targetId) ?? this.#rebuild(targetId);
     }
-    replace(targetId, snapshotRefs = []) {
-        return this.#register(targetId, snapshotRefs, true);
+    replace(targetId, snapshotRefs = [], slots) {
+        this.registerSnapshot(targetId, snapshotRefs, true, slots);
+        return this.forTarget(targetId);
     }
-    merge(targetId, snapshotRefs = []) {
-        return this.#register(targetId, snapshotRefs, false);
+    merge(targetId, snapshotRefs = [], slots) {
+        this.registerSnapshot(targetId, snapshotRefs, false, slots);
+        return this.forTarget(targetId);
     }
     exportState(targetId) {
         return structuredClone(this.#states.get(targetId));
     }
-    restore(targetId, state) {
+    restore(targetId, state, mode) {
+        // Only the ledger's immutable snapshot view can be shared by identity.
+        if (mode &&
+            this.#source?.targetId === targetId &&
+            this.#source.state === state)
+            return;
         this.clear(targetId);
-        if (state)
-            this.#states.set(targetId, validatePageRefState(state));
-        this.#rebuild(targetId);
+        if (!state)
+            return;
+        this.#states.set(targetId, validatePageRefState(state));
+        if (mode && Object.isFrozen(state) && Object.isFrozen(state.refs))
+            this.#source = { targetId, state };
+        // Most restores are immediately followed by a merge/replace. Defer
+        // indexing until the first read unless stale entries need pruning.
+        if (state.refs.length > MAX_INVALIDATED_REFS_PER_TARGET) {
+            this.#rebuild(targetId);
+        }
     }
     invalidateChangedDocuments(targetId, documents) {
         const state = this.#states.get(targetId);
         if (!state)
-            return;
+            return false;
+        const source = this.#source?.targetId === targetId ? this.#source : undefined;
+        const checked = source?.documents;
+        if (checked?.size === documents.size &&
+            Array.from(documents).every(([frame, id]) => checked.get(frame) === id))
+            return false;
+        let changed = false;
         const superseded = new Set();
         for (const ref of state.refs) {
             if (!ref.documentId ||
                 ref.documentId !== pageRefDocumentId(ref, documents)) {
+                if (ref.active)
+                    changed = true;
                 ref.active = false;
                 superseded.add(ref);
             }
         }
+        if (!changed && superseded.size <= MAX_SUPERSEDED_REFS_PER_TARGET) {
+            if (source)
+                source.documents = new Map(documents);
+            return false;
+        }
+        this.#source = undefined;
         // Identity includes the document, so a superseded document's refs can never
         // be revived; they only serve as "Stale ref" tombstones. Keeping every one
         // makes each later snapshot load, rebuild and persist them all, so only the
@@ -18853,28 +19228,60 @@ class PageRefRegistry {
             state.refs = state.refs.filter((ref) => !(superseded.has(ref) && excess-- > 0));
         }
         this.#rebuild(targetId);
+        return true;
     }
-    #register(targetId, snapshotRefs, replace) {
+    /** Native id rewrites and changes to the persisted public mapping are independent. */
+    registerSnapshot(targetId, snapshotRefs, replace, slots) {
         assertTargetId$1(targetId);
         const state = this.#states.get(targetId) || { nextRef: 1, refs: [] };
-        const byIdentity = new Map(state.refs
-            .filter((ref) => ref.frameProvenance !== "unknown")
-            .map((ref) => [nodeIdentity(ref), ref]));
-        const byId = new Map(state.refs.map((ref) => [ref.refId, ref]));
+        // A failed or mutating registration must reload from disk next time.
+        const source = this.#source?.targetId === targetId ? this.#source : undefined;
+        this.#source = undefined;
+        const byIdentity = source?.byIdentity ?? new Map();
+        const byId = source?.byId ?? new Map();
+        if (!source?.byId) {
+            for (const ref of state.refs) {
+                if (ref.frameProvenance !== "unknown")
+                    byIdentity.set(nodeIdentity(ref), ref);
+                byId.set(ref.refId, ref);
+            }
+        }
         const firstUnused = state.nextRef;
-        if (replace)
-            for (const ref of state.refs)
-                ref.active = false;
-        for (const ref of snapshotRefs) {
+        let dirty = false;
+        let recycledRows;
+        for (let i = 0; i < snapshotRefs.length; i++) {
+            const ref = snapshotRefs[i];
             if (!ref ||
                 !Number.isSafeInteger(ref.backendNodeId) ||
                 ref.backendNodeId <= 0)
                 continue;
             // Unknown frame provenance cannot establish identity across snapshots.
+            const identity = nodeIdentity(ref);
             const previous = ref.frameProvenance === "unknown"
                 ? undefined
-                : byIdentity.get(nodeIdentity(ref));
-            let refId = previous?.refId;
+                : byIdentity.get(identity);
+            // A virtualized table can bind the same DOM node to a different row.
+            // Retire that public handle even for a partial observation. Keeping
+            // rowContext out of nodeIdentity also prevents A -> B -> A from
+            // reviving a previously retired handle.
+            const reused = previous &&
+                (previous.rowContext !== ref.rowContext || previous.rowRetired);
+            if (!previous?.active ||
+                reused ||
+                previous.role !== ref.role ||
+                previous.name !== ref.name ||
+                previous.frameProvenance !== ref.frameProvenance)
+                dirty = true;
+            if (reused) {
+                if (previous.rowContext && !previous.rowRetired) {
+                    recycledRows ??= new Map();
+                    const owners = recycledRows.get(previous.rowContext) ?? new Set();
+                    owners.add(JSON.stringify([previous.frameId, previous.documentId]));
+                    recycledRows.set(previous.rowContext, owners);
+                }
+                previous.active = false;
+            }
+            let refId = reused ? undefined : previous?.refId;
             if (!refId) {
                 const nativeId = Number(ref.refId ?? ref.backendNodeId);
                 const candidate = Number.isSafeInteger(nativeId) &&
@@ -18887,7 +19294,16 @@ class PageRefRegistry {
                 if (!Number.isSafeInteger(state.nextRef))
                     throw new Error("Page ref ids exhausted");
             }
+            if (slots && String(ref.refId ?? ref.backendNodeId) !== refId) {
+                // Slots refer only to this response. Zero keeps the rendered id.
+                slots.pageRefIds ??= new Float64Array(snapshotRefs.length);
+                slots.pageRefIds[i] = Number(refId);
+            }
             ref.refId = Number(refId);
+            // A stable partial observation leaves the stored records untouched.
+            // Full observations need fresh records to identify omitted entries.
+            if (source && !replace && !dirty)
+                continue;
             const stored = {
                 refId,
                 backendNodeId: ref.backendNodeId,
@@ -18896,17 +19312,66 @@ class PageRefRegistry {
                 frameId: ref.frameId,
                 frameProvenance: ref.frameProvenance,
                 documentId: ref.documentId,
+                ...(ref.rowContext ? { rowContext: ref.rowContext } : {}),
                 active: true,
             };
             byId.set(refId, stored);
-            byIdentity.set(nodeIdentity(stored), stored);
+            if (ref.frameProvenance !== "unknown")
+                byIdentity.set(identity, stored);
+        }
+        if (replace || recycledRows) {
+            // A subtree can reveal a replacement while omitting the other
+            // controls in that row. Their old handles must expire together.
+            for (const old of state.refs) {
+                const retired = old.rowContext &&
+                    recycledRows
+                        ?.get(old.rowContext)
+                        ?.has(JSON.stringify([old.frameId, old.documentId]));
+                if (!retired && !(replace && old.active))
+                    continue;
+                if (byId.get(old.refId) !== old)
+                    continue;
+                // Omission alone (e.g. while filtering) is reversible. Reuse isn't.
+                if (retired)
+                    old.rowRetired = true;
+                old.active = false;
+                dirty = true;
+            }
+        }
+        if (!dirty && source) {
+            if (replace)
+                state.refs = [...byId.values()];
+            source.byId = byId;
+            source.byIdentity = byIdentity;
+            this.#source = source;
+            return false;
         }
         state.refs = [...byId.values()];
         this.#states.set(targetId, state);
-        return this.#rebuild(targetId);
+        this.#targets.delete(targetId);
+        if (state.refs.length > MAX_INVALIDATED_REFS_PER_TARGET)
+            this.#rebuild(targetId);
+        return dirty;
+    }
+    retireRow(targetId, refId) {
+        const refs = this.#states.get(targetId)?.refs;
+        const saved = refs?.find((ref) => ref.refId === refId);
+        if (!refs || !saved?.rowContext)
+            return;
+        for (const ref of refs) {
+            if (ref.rowContext === saved.rowContext &&
+                ref.frameId === saved.frameId &&
+                ref.documentId === saved.documentId) {
+                ref.rowRetired = true;
+                ref.active = false;
+            }
+        }
+        this.#source = undefined;
+        this.#targets.delete(targetId);
     }
     invalidate(targetId) {
         assertTargetId$1(targetId);
+        this.#source = undefined;
         const state = this.#states.get(targetId);
         if (state)
             for (const ref of state.refs)
@@ -18915,12 +19380,15 @@ class PageRefRegistry {
     }
     isInvalidated(targetId, refId) {
         assertTargetId$1(targetId);
+        if (this.#source?.targetId === targetId && this.#source.byId)
+            return this.#source.byId.get(refId)?.active === false;
         return (this.#states
             .get(targetId)
             ?.refs.some((ref) => ref.refId === refId && !ref.active) ?? false);
     }
     clear(targetId) {
         assertTargetId$1(targetId);
+        this.#source = undefined;
         this.#targets.delete(targetId);
         this.#states.delete(targetId);
     }
@@ -18934,8 +19402,11 @@ class PageRefRegistry {
                     inactive--;
                     return false;
                 }
-                if (ref.active)
+                if (ref.active) {
                     refs.addWithFrame(ref.refId, ref.backendNodeId, ref.role, ref.name, undefined, ref.frameId, ref.frameProvenance);
+                    if (ref.rowContext)
+                        refs.get(ref.refId).rowContext = ref.rowContext;
+                }
                 return true;
             });
         }
@@ -18945,6 +19416,10 @@ class PageRefRegistry {
 }
 /** Reject corrupt persisted mappings instead of reconstructing native ids. */
 function validatePageRefState(value) {
+    return structuredClone(checkedPageRefState(value));
+}
+/** Only reuse the returned object when the caller owns the parsed JSON. */
+function checkedPageRefState(value) {
     const state = value;
     const ids = new Set();
     if (!state ||
@@ -18960,14 +19435,16 @@ function validatePageRefState(value) {
                 !Number.isSafeInteger(ref.backendNodeId) ||
                 ref.backendNodeId <= 0 ||
                 typeof ref.active !== "boolean" ||
+                (ref.rowRetired !== undefined &&
+                    (ref.rowRetired !== true || ref.active || !ref.rowContext)) ||
                 ![undefined, "page", "frame", "unknown"].includes(ref.frameProvenance) ||
-                [ref.frameId, ref.documentId, ref.role, ref.name].some((value) => value !== undefined && typeof value !== "string"))
+                [ref.frameId, ref.documentId, ref.role, ref.name, ref.rowContext].some((value) => value !== undefined && typeof value !== "string"))
                 return true;
             ids.add(ref.refId);
             return false;
         }))
         throw new Error("Invalid persisted Page refs; take a new snapshot");
-    return structuredClone(state);
+    return state;
 }
 function nodeIdentity(ref) {
     return JSON.stringify([
@@ -18987,8 +19464,15 @@ function assertTargetId$1(targetId) {
     }
 }
 
+function freezePageRefs(state) {
+    for (const ref of state.refs)
+        Object.freeze(ref);
+    Object.freeze(state.refs);
+    return Object.freeze(state);
+}
 const DEFAULT_STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_WRITE_CONFLICTS = 8;
+const REF_CONFLICT = "Page refs changed during registration; take a new snapshot";
 const LEDGER_FILE_PATTERN = /^space-\d+(@[A-Za-z0-9_-]+)?(\.\d+)?\.json$/;
 /**
  * Codes under which an existing ledger version cannot be opened right now.
@@ -19048,6 +19532,7 @@ class PageLedgerStore {
     #now;
     #remove;
     #read;
+    #snapshot;
     #sleep;
     #resolvedBrowserInstanceId;
     #cleanup;
@@ -19060,16 +19545,15 @@ class PageLedgerStore {
                 : options.staleAfterMs;
         this.#now = options.now || Date.now;
         this.#remove = options.remove || ((path) => rm(path, { force: true }));
-        this.#read = options.read || ((path) => readFile(path, "utf8"));
+        this.#read = options.read;
         this.#sleep = options.sleep || setTimeout$1;
         if (!Number.isFinite(this.#staleAfterMs) || this.#staleAfterMs < 0) {
             throw new TypeError("staleAfterMs must be a non-negative number");
         }
     }
-    async read(spaceId) {
+    async read(spaceId, mode) {
         assertSpaceId(spaceId);
-        const ledger = await this.#readCurrent(spaceId);
-        return cloneLedger(ledger);
+        return (await this.#load(spaceId, mode)).ledger;
     }
     /** Replace any stale state for a newly created space with its Agent-owned p1. */
     async initializeCreatedSpace(spaceId, targetId) {
@@ -19097,6 +19581,8 @@ class PageLedgerStore {
      */
     async discard(spaceId) {
         assertSpaceId(spaceId);
+        if (this.#snapshot?.ledger.spaceId === spaceId)
+            this.#snapshot = undefined;
         const browserInstanceId = await this.#currentBrowserInstanceId();
         await this.#removeAll(await this.#listVersions(spaceId, browserInstanceId));
     }
@@ -19116,9 +19602,9 @@ class PageLedgerStore {
             ledger.userControlPending = true;
         });
     }
-    async getPage(spaceId, label) {
+    async getPage(spaceId, label, mode) {
         assertLabel(label);
-        const ledger = await this.read(spaceId);
+        const ledger = await this.read(spaceId, mode);
         const entry = ledger.pages[label];
         if (entry)
             return { label, ...entry };
@@ -19153,14 +19639,26 @@ class PageLedgerStore {
         });
         return added;
     }
-    async setPageRefs(spaceId, label, refs) {
+    /** A guarded write takes ownership of the registry's detached export. */
+    async setPageRefs(spaceId, label, refs, expected) {
         assertLabel(label);
+        const next = expected
+            ? freezePageRefs(checkedPageRefState(refs))
+            : validatePageRefState(refs);
         await this.#update(spaceId, (ledger) => {
             const page = ledger.pages[label];
             if (!page)
                 throw new Error(`page label not found: ${label}`);
-            page.refs = validatePageRefState(refs);
-        });
+            // A concurrent snapshot may already have assigned the same public id
+            // to another node. Check again on write conflicts, page by page.
+            if (expected &&
+                (expected.targetId !== page.targetId ||
+                    (expected.refs !== page.refs &&
+                        JSON.stringify(expected.refs) !== JSON.stringify(page.refs)))) {
+                throw new Error(REF_CONFLICT);
+            }
+            ledger.pages[label] = { ...page, refs: next };
+        }, undefined, expected ? "refs" : undefined);
     }
     async closePage(spaceId, label) {
         assertLabel(label);
@@ -19270,16 +19768,22 @@ class PageLedgerStore {
             ledger.userControlPending = false;
         }, options.signal);
     }
-    async #update(spaceId, mutate, signal) {
+    async #update(spaceId, mutate, signal, mode) {
         assertSpaceId(spaceId);
         for (let conflicts = 0;; conflicts++) {
-            const { ledger, files } = await this.#load(spaceId);
+            const { ledger: current, files } = await this.#load(spaceId, mode ?? "write");
+            // A ref writer only replaces one page. It can reuse the immutable
+            // read used for registration without parsing all the other pages.
+            const ledger = mode
+                ? { ...current, pages: { ...current.pages } }
+                : current;
             // Loading may wait on a locked version; do not write once aborted.
             signal?.throwIfAborted();
             mutate(ledger);
             try {
                 await this.#write(spaceId, ledger, files);
-                return cloneLedger(ledger);
+                // Only the private ref writer shares nested immutable records.
+                return ledger;
             }
             catch (error) {
                 if (!(error instanceof LedgerWriteConflict) ||
@@ -19289,20 +19793,18 @@ class PageLedgerStore {
             }
         }
     }
-    async #readCurrent(spaceId) {
-        return (await this.#load(spaceId)).ledger;
-    }
     /**
      * The current ledger plus every version file it was chosen from. A version
      * held open by another process is retried with backoff, then reported.
      */
-    async #load(spaceId) {
+    async #load(spaceId, mode) {
         for (let attempt = 0;; attempt++) {
             try {
-                return await this.#loadOnce(spaceId);
+                return await this.#loadOnce(spaceId, mode);
             }
             catch (error) {
-                if (!(error instanceof LedgerLockedError) ||
+                if (!(error instanceof LedgerLockedError ||
+                    error instanceof LedgerWriteConflict) ||
                     attempt >= LOCKED_READ_ATTEMPTS) {
                     throw error;
                 }
@@ -19310,19 +19812,20 @@ class PageLedgerStore {
             }
         }
     }
-    async #loadOnce(spaceId) {
+    async #loadOnce(spaceId, mode) {
         const browserInstanceId = await this.#currentBrowserInstanceId();
         await this.#cleanupExpiredLedgers(browserInstanceId);
         const files = await this.#listVersions(spaceId, browserInstanceId);
         for (const file of files) {
-            const stored = await this.#readLedgerJson(file.path);
-            if (stored === undefined)
-                continue;
-            return {
-                ledger: ownedLedger(stored, spaceId, file.path, browserInstanceId) ||
-                    emptyLedger(spaceId, browserInstanceId),
-                files,
-            };
+            const ledger = await this.#readLedger(file.path, spaceId, browserInstanceId, file.seq && mode && mode !== "write" ? "snapshot" : undefined);
+            if (ledger)
+                return { ledger, files };
+            // Readers may fall back to an older version. No writer may
+            // publish over a newer mapping that is still being written.
+            if (mode === "refs")
+                throw new Error(REF_CONFLICT);
+            if (mode === "write")
+                throw new LedgerWriteConflict(`Cannot update page ledger while ${file.path} is missing or incomplete`);
         }
         if (browserInstanceId === undefined || files.length > 0) {
             return { ledger: emptyLedger(spaceId, browserInstanceId), files };
@@ -19331,10 +19834,7 @@ class PageLedgerStore {
         // Move this instance's ledger (or one from before instance ids existed)
         // so an SDK upgrade does not discard live Page labels.
         const legacyPath = this.#legacyPath(spaceId);
-        const legacy = await this.#readLedgerJson(legacyPath);
-        const ledger = legacy === undefined
-            ? undefined
-            : ownedLedger(legacy, spaceId, legacyPath, browserInstanceId);
+        const ledger = await this.#readLedger(legacyPath, spaceId, browserInstanceId, "legacy");
         if (!ledger) {
             return { ledger: emptyLedger(spaceId, browserInstanceId), files };
         }
@@ -19370,7 +19870,7 @@ class PageLedgerStore {
         const seq = (files[0]?.seq ?? 0) + 1;
         const path = `${this.#base(spaceId, await this.#currentBrowserInstanceId())}.${seq}.json`;
         try {
-            await writeFile(path, `${JSON.stringify(ledger, null, 2)}\n`, {
+            await writeFile(path, `${JSON.stringify(ledger)}\n`, {
                 encoding: "utf8",
                 flag: "wx",
                 mode: 0o600,
@@ -19474,10 +19974,36 @@ class PageLedgerStore {
      * exists but cannot be opened is reported instead, so a reader never
      * mistakes a locked current version for a missing one.
      */
-    async #readLedgerJson(path) {
+    async #readLedger(path, spaceId, browserInstanceId, mode) {
         let raw;
+        let version;
         try {
-            raw = await this.#read(path);
+            if (mode === "snapshot" && !this.#read) {
+                // Always list and open the newest version. A space can be recreated
+                // with the same sequence number. Stat and read the same open file.
+                const file = await open(path, "r");
+                try {
+                    const s = await file.stat({ bigint: true });
+                    version = [
+                        path,
+                        s.dev,
+                        s.ino,
+                        s.birthtimeNs,
+                        s.ctimeNs,
+                        s.mtimeNs,
+                        s.size,
+                    ].join(":");
+                    if (this.#snapshot?.version === version)
+                        return this.#snapshot.ledger;
+                    raw = await file.readFile("utf8");
+                }
+                finally {
+                    await file.close();
+                }
+            }
+            else {
+                raw = await (this.#read ? this.#read(path) : readFile(path, "utf8"));
+            }
         }
         catch (error) {
             if (error?.code === "ENOENT")
@@ -19487,12 +20013,30 @@ class PageLedgerStore {
             }
             throw error;
         }
+        let stored;
         try {
-            return JSON.parse(raw);
+            stored = JSON.parse(raw);
         }
         catch {
             return undefined;
         }
+        const ledger = ownedLedger(stored, spaceId, path, browserInstanceId);
+        if (!ledger)
+            return mode === "legacy"
+                ? undefined
+                : emptyLedger(spaceId, browserInstanceId);
+        if (version) {
+            // Share one read-only version. Regular reads and writes still own
+            // freshly parsed data, including when another writer wins a conflict.
+            for (const page of Object.values(ledger.pages)) {
+                if (page.refs)
+                    freezePageRefs(page.refs);
+                Object.freeze(page);
+            }
+            Object.values(ledger).forEach(Object.freeze);
+            this.#snapshot = { version, ledger: Object.freeze(ledger) };
+        }
+        return ledger;
     }
     #base(spaceId, browserInstanceId) {
         return join(this.rootDir, `space-${spaceId}${scopeSuffix(browserInstanceId)}`);
@@ -19636,7 +20180,7 @@ function validateLedger(value, expectedSpaceId, path) {
                 : {}),
             ...(page.refs === undefined
                 ? {}
-                : { refs: validatePageRefState(page.refs) }),
+                : { refs: checkedPageRefState(page.refs) }),
         };
     }
     const normalizedUnmanagedTargets = Object.fromEntries(Object.entries(unmanagedTargets).map(([targetId, openedBy]) => [
@@ -19661,9 +20205,6 @@ function validateLedger(value, expectedSpaceId, path) {
 }
 function normalizePageOrigin(value) {
     return value === "agent" ? "agent" : "unknown";
-}
-function cloneLedger(ledger) {
-    return structuredClone(ledger);
 }
 function assertSpaceId(spaceId) {
     if (!Number.isInteger(spaceId) || spaceId < 0) {
@@ -19927,6 +20468,8 @@ class PageMouse {
     #y = 0;
     #buttons = 0;
     #lastButton = "none";
+    /** Unregisters the cancellation reset of each pressed button's owner. */
+    #pendingResets = new Map();
     constructor(run, runObserved, modifierMask) {
         this.#run = run;
         this.#runObserved = runObserved;
@@ -19958,6 +20501,14 @@ class PageMouse {
         await this.#run((services, sessionId) => mouseButtonInPage(services, sessionId, "mousePressed", this.#x, this.#y, nextButtons, options, this.#modifierMask()).then(() => undefined));
         this.#buttons = nextButtons;
         this.#lastButton = button;
+        // Forget only this button if its (plugin) owner is cancelled.
+        this.#pendingResets.get(button)?.();
+        this.#pendingResets.set(button, onAmbientInputPressed(() => {
+            this.#pendingResets.delete(button);
+            this.#buttons &= ~mouseButtonMask(button);
+            if (this.#lastButton === button)
+                this.#lastButton = "none";
+        }));
     }
     async up(options = {}) {
         validatePublicApiOptions("Page.mouse.up", options);
@@ -19966,6 +20517,8 @@ class PageMouse {
         await this.#run((services, sessionId) => mouseButtonInPage(services, sessionId, "mouseReleased", this.#x, this.#y, nextButtons, options, this.#modifierMask()).then(() => undefined));
         this.#buttons = nextButtons;
         this.#lastButton = "none";
+        this.#pendingResets.get(button)?.();
+        this.#pendingResets.delete(button);
     }
     async wheel(deltaX, deltaY, options = {}) {
         validatePublicApiOptions("Page.mouse.wheel", options);
@@ -20107,7 +20660,7 @@ const baseDefaultServices = {
         await invokeEgo("page.mouse.label", () => ego.setAgentTaskState(state));
     },
     withTemporaryClipboardText,
-    snapshot: snapshotRaw,
+    snapshot: captureSnapshot,
     screenshot: captureScreenshotForSession,
     pendingDialog,
     prepareFileChooser,
@@ -20828,6 +21381,7 @@ function openedElsewhere(openerId, opener) {
 /** The ready status of a space from one reconciled ledger and tab list. */
 function readyRoundStatus(ledger, tabs) {
     const titles = new Map(tabs.map((tab) => [tab.targetId, tab.title || ""]));
+    const urls = new Map(tabs.map((tab) => [tab.targetId, tab.url]));
     return {
         state: "ready",
         pages: sortPages(Object.entries(ledger.pages)
@@ -20836,6 +21390,7 @@ function readyRoundStatus(ledger, tabs) {
             label,
             title: titles.get(page.targetId),
             targetId: page.targetId,
+            url: urls.get(page.targetId) || undefined,
             openedBy: page.openedBy,
             createdInTask: page.createdInTask,
         }))),
@@ -21038,16 +21593,16 @@ class Page {
         if (options.root !== undefined && options.root.trim().length === 0) {
             throw pageSnapshotOptionsError("page.snapshot root must be a non-empty snapshot ref or locator");
         }
-        const page = await this.#resolve();
-        // Exclusive: the native snapshot reads whichever tab is in front, so no
-        // other Page may be activated between #activate() and the capture.
+        const page = await this.#resolve("snapshot");
+        // The capture is pinned to this Page by targetId, so it stays on it even
+        // if the selected tab changes while the browser collects frames.
         return this.#withPage(page, async ({ sessionId }) => {
             await this.#activate(page.targetId);
             let root;
             let rootFrameId;
             let rootContext;
             if (rootRefId) {
-                const refs = await this.#refMapForAction(page, sessionId, options.root);
+                const { refMap: refs } = await this.#refMapForAction(page, sessionId, [options.root], "snapshot");
                 const entry = refs.get(rootRefId);
                 if (!entry) {
                     throw new ElementResolutionError(`Unknown ref: ${options.root}`, "permanent");
@@ -21070,10 +21625,21 @@ class Page {
             }
             const { root: _root, ...snapshotOptions } = options;
             const snapshotScope = options.scope ?? "only_within_viewport";
-            const resolveLocatorRoot = async () => {
-                const iframeSessions = await this.#frameSessions(page);
+            let lostFrame;
+            const resolveLocatorRoot = async (iframeSessions) => {
+                lostFrame = undefined;
                 const resolved = await resolveElementBackendNode({
-                    sendRaw: (method, params = {}, targetSessionId) => this.#services.cdp(method, params, targetSessionId),
+                    sendRaw: (method, params = {}, targetSessionId) => {
+                        const request = this.#services.cdp(method, params, targetSessionId);
+                        const id = params.frameId;
+                        if (typeof id !== "string" || !iframeSessions.has(id))
+                            return request;
+                        return request.catch((error) => {
+                            if (isFrameLifecycleError(error))
+                                lostFrame = { id, error };
+                            throw error;
+                        });
+                    },
                 }, sessionId, options.root, iframeSessions);
                 root = resolved.backendNodeId;
                 rootFrameId =
@@ -21084,44 +21650,60 @@ class Page {
                     ? { frameId: resolved.frameId, frameProvenance: "frame" }
                     : { frameProvenance: "page" };
             };
-            const capture = async () => {
-                if (!rootRefId && options.root !== undefined) {
-                    await resolveLocatorRoot();
-                }
-                const result = await this.#services.snapshot({
-                    ...snapshotOptions,
-                    ...(root === undefined ? {} : { root }),
-                    ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
-                    scope: snapshotScope,
-                    includeActionMarks: options.includeActionMarks ?? true,
-                    includeStableLocator: options.includeStableLocator ?? true,
-                });
-                const iframeSessions = Array.isArray(result?.refs) && result.refs.length > 0
-                    ? await this.#frameSessions(page)
-                    : new Map();
-                await preparePageSnapshotResult(this.#services, sessionId, iframeSessions, result, rootContext);
-                return result;
-            };
+            const capture = () => this.#services.snapshot({
+                ...snapshotOptions,
+                ...(root === undefined ? {} : { root }),
+                ...(rootFrameId === undefined ? {} : { frameId: rootFrameId }),
+                scope: snapshotScope,
+                includeActionMarks: options.includeActionMarks ?? true,
+                includeStableLocator: options.includeStableLocator ?? true,
+            }, { targetId: page.targetId });
             // An input action that triggers a navigation returns before the new
             // document commits, so the commit often lands inside the very next
             // snapshot. A capture that straddles a commit mixes two documents and is
             // discarded; the documents read after it are the baseline for the retry,
             // which captures the stable new document in the common case.
-            let documents = await this.#pageDocuments(page, sessionId);
+            let { documents, iframeSessions } = await this.#pageDocuments(page, sessionId);
             let result;
+            let invalidated = false;
+            let stored;
             for (let attempt = 0;; attempt += 1) {
                 const beforeDocuments = documents;
+                if (!rootRefId && options.root !== undefined) {
+                    try {
+                        await resolveLocatorRoot(iframeSessions);
+                    }
+                    catch (error) {
+                        // A child can move to another renderer during global lookup.
+                        // Recheck uniqueness only if that frame changed ownership.
+                        if (!lostFrame ||
+                            lostFrame.error !== error ||
+                            attempt >= SNAPSHOT_DOCUMENT_CHANGE_RETRIES)
+                            throw error;
+                        const next = await this.#pageDocuments(page, sessionId);
+                        if (next.iframeSessions.get(lostFrame.id) ===
+                            iframeSessions.get(lostFrame.id))
+                            throw error;
+                        ({ documents, iframeSessions } = next);
+                        continue;
+                    }
+                }
                 result = await capture();
-                documents = await this.#pageDocuments(page, sessionId);
+                ({ documents, iframeSessions } = await this.#pageDocuments(page, sessionId));
                 if (rootRefId) {
                     // The subtree root is a node of the document the refs were taken
                     // from. Once that document is gone, a retry would capture whatever
                     // node now carries its backend id, so the root is stale instead.
                     // Superseded refs may be pruned outright, so a root that is no
                     // longer active is stale too, not only one kept as a tombstone.
+                    // Another writer may have retired this root during capture.
+                    stored = await this.#loadRefs(page, "snapshot");
                     const registry = this.#services.pageRefs;
-                    registry.invalidateChangedDocuments(page.targetId, documents);
-                    if (!registry.forTarget(page.targetId).get(rootRefId)) {
+                    invalidated = registry.invalidateChangedDocuments(page.targetId, documents);
+                    const current = registry.forTarget(page.targetId).get(rootRefId);
+                    if (!current ||
+                        current.backendNodeId !== root ||
+                        current.frameId !== rootContext?.frameId) {
                         throw new ElementResolutionError(`Stale ref: @${rootRefId}; take a new snapshot`, "permanent");
                     }
                 }
@@ -21142,42 +21724,29 @@ class Page {
                     throw new ElementResolutionError("Page changed during snapshot; take a new snapshot", "transient");
                 }
             }
+            let capturedRoot;
             for (const ref of result?.refs || []) {
                 ref.documentId = pageRefDocumentId(ref, documents);
+                if (rootRefId &&
+                    ref.backendNodeId === root &&
+                    ref.frameId === rootContext?.frameId)
+                    capturedRoot = ref;
             }
-            await this.#loadRefs(page);
-            this.#services.pageRefs.invalidateChangedDocuments(page.targetId, documents);
-            await this.#registerSnapshotRefs(page, result, snapshotScope === "full_page");
+            if (!stored) {
+                stored = await this.#loadRefs(page, "snapshot");
+                invalidated = this.#services.pageRefs.invalidateChangedDocuments(page.targetId, documents);
+            }
+            await this.#registerSnapshotRefs(page, result, snapshotScope === "full_page", invalidated, stored);
+            // Registration retires a recycled row even when its node and document
+            // survive. Persist that retirement, but never return the replacement.
+            if (capturedRoot && String(capturedRoot.refId) !== rootRefId) {
+                throw new ElementResolutionError(`Stale ref: @${rootRefId}; take a new snapshot`, "permanent");
+            }
+            // The first read of content renders the ids registered above. The
+            // browser also appends the viewport footer, from the same layout pass.
             const content = result?.content || "";
-            const header = await this.#snapshotHeader(page);
-            const overflow = snapshotScope === "only_within_viewport"
-                ? await this.#viewportOverflowHint(sessionId)
-                : "";
-            if (!overflow)
-                return `${header}\n${content}`;
-            // The native content ends with a newline; keep the hint directly below
-            // the last node instead of after a blank line.
-            return `${header}\n${content.replace(/\n+$/, "")}\n${overflow}`;
+            return `${await this.#snapshotHeader(page)}\n${content}`;
         });
-    }
-    /**
-     * One trailing line for a viewport snapshot when the document scrolls past
-     * the viewport. The native viewport snapshot silently omits offscreen nodes,
-     * so without this line an agent cannot tell "no result yet" from "the result
-     * is below the fold". Any failure to read the metrics (pending dialog, lost
-     * frame, slow page) degrades to no hint rather than a failed snapshot.
-     */
-    async #viewportOverflowHint(sessionId) {
-        if (this.#services.pendingDialog(sessionId))
-            return "";
-        let metrics;
-        try {
-            metrics = await evaluateInSession(this.#services, sessionId, VIEWPORT_METRICS_EXPRESSION, false, undefined, VIEWPORT_METRICS_TIMEOUT_MS, VIEWPORT_METRICS_TIMEOUT_MS);
-        }
-        catch {
-            return "";
-        }
-        return viewportOverflowHint(metrics);
     }
     async url() {
         return this.#evaluate("location.href", false);
@@ -21220,6 +21789,7 @@ class Page {
                     return;
                 settled = true;
                 unsubscribe();
+                unregister();
                 if (timer)
                     clearTimeout(timer);
                 operation();
@@ -21235,6 +21805,9 @@ class Page {
                 });
             };
             const unsubscribe = subscribeUnhandledPageNotices(onNotice);
+            // A cancelled site plugin's waiter must not take (and mark observed) a
+            // popup the caller opens later.
+            const unregister = onAmbientCleanup(() => finish(() => reject(new Error("the site plugin was cancelled"))));
             timer = setTimeout(() => {
                 finish(() => reject(new Error(`page.waitForEvent("popup") timed out after ${timeoutMs}ms`)));
             }, timeoutMs);
@@ -21476,7 +22049,9 @@ class Page {
         const page = await this.#resolve();
         return this.#sharedPage(page, async ({ sessionId }) => {
             await this.#activate(page.targetId);
-            const refMap = await this.#refMapForAction(page, sessionId, selector);
+            const { refMap } = await this.#refMapForAction(page, sessionId, [
+                selector,
+            ]);
             return waitForSelectorInPage(this.#services, sessionId, refMap, selector, options, (timeoutMs) => this.#frameSessions(page, timeoutMs));
         });
     }
@@ -21623,6 +22198,13 @@ class Page {
             }
         })();
     }
+    /**
+     * Run a site plugin command with this Page as its default Page. The plugin
+     * gets the same helpers as an Agent script; see plugins().
+     */
+    async runPlugin(ref, args, options) {
+        return pluginRunner()(this, this.#task, ref, args, options);
+    }
     async close() {
         const page = await this.#resolve();
         await this.#services.gate.withSpace(this.spaceId, async () => {
@@ -21669,19 +22251,20 @@ class Page {
             removeRoundStatusPage(this.spaceId, this.label);
         });
     }
-    async #resolve() {
+    async #resolve(mode) {
         if (this.#task[finishedTaskToken]) {
             throw new Error(`page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`);
         }
         this.#task[touchRoundToken]();
         const entry = await this.#services.ledger
-            .getPage(this.spaceId, this.label)
+            .getPage(this.spaceId, this.label, mode)
             .catch(async (error) => {
             throw await this.#task[describeMissingPageToken](this.label, error);
         });
         this.#targetId = entry.targetId;
         this.#openedBy = entry.openedBy;
         markPageObserved(this.spaceId, entry.targetId);
+        notifyPageTouched(this, this.#task);
         return { spaceId: this.spaceId, targetId: entry.targetId };
     }
     async #evaluate(expression, hasArgument, argument, activate = false) {
@@ -21712,13 +22295,52 @@ class Page {
         const selectors = Array.isArray(selector) ? selector : [selector];
         const timeoutMs = options.timeout ?? DEFAULT_PAGE_ACTION_TIMEOUT_MS;
         const actionName = options.actionName ?? "page action";
-        const { receipt } = await this.#runActionBoundary(page, (sessionId) => this.#retryElementAction(actionName, timeoutMs, sessionId, (remainingMs) => this.#resolveActionTargets(page, sessionId, remainingMs, ...selectors), ({ refMap, iframeSessions }, services) => operation(sessionId, refMap, iframeSessions, services)), { guardFileChooser: options.guardFileChooser });
+        const { receipt } = await this.#runActionBoundary(page, (sessionId) => this.#retryElementAction(actionName, timeoutMs, sessionId, (remainingMs) => this.#resolveActionTargets(page, sessionId, remainingMs, ...selectors), ({ refMap, iframeSessions, recheckRow }, services) => operation(sessionId, refMap, iframeSessions, recheckRow ? { ...services, recheckRow } : services)), { guardFileChooser: options.guardFileChooser });
         return receipt;
     }
     async #resolveActionTargets(page, sessionId, remainingMs, ...selectors) {
-        const refMap = await this.#refMapForAction(page, sessionId, ...selectors);
+        const { refMap, stored } = await this.#refMapForAction(page, sessionId, selectors);
         const iframeSessions = await this.#frameSessions(page, Math.max(1, remainingMs));
-        return { refMap, iframeSessions };
+        // A virtualized list can rebind the very same node between observations.
+        // Only saved row handles need a native identity check. Never publish its
+        // temporary subtree as a new set of Page refs.
+        const checks = [];
+        for (const selector of selectors) {
+            const id = parseRef(selector);
+            if (!id)
+                continue;
+            const saved = refMap.get(id);
+            if (!saved?.rowContext)
+                continue;
+            const rowContext = saved.rowContext;
+            checks.push(async () => {
+                const check = saved.frameProvenance === "unknown"
+                    ? undefined
+                    : await this.#services.snapshot({
+                        scope: "subtree",
+                        targetId: page.targetId,
+                        root: saved.backendNodeId,
+                        frameId: saved.frameId ?? "",
+                        expectedRowContext: rowContext,
+                        includeStableLocator: false,
+                    });
+                if (check?.rowMatches === true)
+                    return;
+                if (check?.rowMatches === false && stored) {
+                    this.#services.pageRefs.retireRow(page.targetId, id);
+                    await this.#saveRefs(stored);
+                }
+                throw new ElementResolutionError(`Stale ref: @${id}; take a new snapshot`, "permanent");
+            });
+        }
+        if (!checks.length)
+            return { refMap, iframeSessions };
+        const recheckRow = async () => {
+            for (const check of checks)
+                await check();
+        };
+        await recheckRow();
+        return { refMap, iframeSessions, recheckRow };
     }
     /**
      * Report how long the page has been idle when an action target is missing.
@@ -22214,14 +22836,15 @@ class Page {
     async #stopPendingNavigation(sessionId) {
         return stopPendingNavigationInSession(this.#services, sessionId);
     }
-    async #refMapForAction(page, sessionId, ...selectors) {
+    async #refMapForAction(page, sessionId, selectors, mode) {
         if (!selectors.some((selector) => parseRef(selector))) {
-            return this.#services.pageRefs.forTarget(page.targetId);
+            return { refMap: this.#services.pageRefs.forTarget(page.targetId) };
         }
-        await this.#loadRefs(page);
+        const stored = await this.#loadRefs(page, mode);
         const registry = this.#services.pageRefs;
-        registry.invalidateChangedDocuments(page.targetId, await this.#pageDocuments(page, sessionId));
-        await this.#saveRefs(page);
+        const changed = registry.invalidateChangedDocuments(page.targetId, (await this.#pageDocuments(page, sessionId)).documents);
+        if (changed)
+            await this.#saveRefs(stored);
         const refs = registry.forTarget(page.targetId);
         for (const selector of selectors) {
             const refId = parseRef(selector);
@@ -22234,7 +22857,7 @@ class Page {
                 throw new ElementResolutionError(`Unknown ref: ${refId}; take a new snapshot`, "permanent");
             }
         }
-        return refs;
+        return { refMap: refs, stored };
     }
     async #pageDocuments(page, sessionId) {
         const iframeSessions = await this.#frameSessions(page);
@@ -22269,43 +22892,47 @@ class Page {
         for (const frame of frames)
             visit(frame);
         documents.set("", root);
-        return documents;
+        return { documents, iframeSessions };
     }
-    async #loadRefs(page) {
-        const stored = await this.#services.ledger.getPage(page.spaceId, this.label);
-        this.#services.pageRefs.restore(page.targetId, stored.refs);
+    async #loadRefs(page, mode) {
+        const stored = await this.#services.ledger.getPage(page.spaceId, this.label, "snapshot");
+        if (stored.targetId !== page.targetId) {
+            throw new ElementResolutionError("Page changed during snapshot; take a new snapshot", "transient");
+        }
+        this.#services.pageRefs.restore(page.targetId, stored.refs, mode);
+        return stored;
     }
-    async #saveRefs(page) {
-        const refs = this.#services.pageRefs.exportState(page.targetId);
-        if (refs)
-            await this.#services.ledger.setPageRefs(page.spaceId, this.label, refs);
+    async #saveRefs(stored) {
+        const refs = this.#services.pageRefs.exportState(stored.targetId);
+        if (refs) {
+            await this.#services.ledger.setPageRefs(this.spaceId, this.label, refs, stored);
+            stored.refs = refs;
+        }
     }
     async #invalidateRefs(page) {
-        await this.#loadRefs(page);
+        const stored = await this.#loadRefs(page, "snapshot");
         this.#services.pageRefs.invalidate(page.targetId);
-        await this.#saveRefs(page);
+        await this.#saveRefs(stored);
     }
-    async #registerSnapshotRefs(page, result, replace) {
+    async #registerSnapshotRefs(page, result, replace, invalidated, stored) {
         const nativeRefs = result?.refs || [];
-        const originalIds = nativeRefs.map((ref) => String(ref.refId ?? ref.backendNodeId));
-        const registry = this.#services.pageRefs;
-        const refs = replace
-            ? registry.replace(page.targetId, nativeRefs)
-            : registry.merge(page.targetId, nativeRefs);
-        if (typeof result?.content === "string") {
-            result.content = rewriteSnapshotRefIds(result.content, new Map(nativeRefs.map((ref, index) => [
-                originalIds[index],
-                String(ref.refId),
-            ])));
+        // The browser renders the text on first read of content, after this
+        // registration has stored the public ids in pageRefIds. A result with refs
+        // but no such slot already carries native ids that cannot be corrected.
+        if (result &&
+            (result.snapshotVersion !== 2 ||
+                (nativeRefs.length > 0 && result.pageRefIds !== null))) {
+            throw new Error("page.snapshot: this ego lite does not return snapshot protocol 2; update ego lite to the version that matches this SDK");
         }
-        await this.#saveRefs(page);
-        return refs;
+        const dirty = this.#services.pageRefs.registerSnapshot(page.targetId, nativeRefs, replace, nativeRefs.length > 0 ? result : undefined);
+        if (invalidated || dirty)
+            await this.#saveRefs(stored);
     }
     async #snapshotHeader(page) {
         try {
             const [tabs, ledger] = await Promise.all([
                 this.#services.listTabs(),
-                this.#services.ledger.read(this.spaceId),
+                this.#services.ledger.read(this.spaceId, "snapshot"),
             ]);
             return snapshotSourceHeader({
                 currentLabel: this.label,
@@ -22323,34 +22950,6 @@ class Page {
         await this.#services.cdp("Target.activateTarget", { targetId });
         this.#services.setPreferredTarget(targetId);
     }
-}
-const VIEWPORT_METRICS_TIMEOUT_MS = 2_000;
-// Keep the field names distinct from page.info() so test doubles and log
-// readers can tell the two reads apart.
-const VIEWPORT_METRICS_EXPRESSION = "({viewportHeight:innerHeight,scrollY:scrollY,pageHeight:document.documentElement.scrollHeight})";
-/**
- * Describe scrollable content outside the viewport, or return "" when the
- * viewport already shows the whole document. Sub-pixel differences from
- * fractional layout are ignored so a page that fits never gets a hint.
- */
-function viewportOverflowHint(metrics) {
-    if (!metrics || typeof metrics !== "object")
-        return "";
-    const { viewportHeight, scrollY, pageHeight } = metrics;
-    if (!Number.isFinite(viewportHeight) ||
-        !Number.isFinite(scrollY) ||
-        !Number.isFinite(pageHeight)) {
-        return "";
-    }
-    const top = Math.round(scrollY);
-    const viewport = Math.round(viewportHeight);
-    const page = Math.round(pageHeight);
-    const above = top > 1;
-    const below = page - (top + viewport) > 1;
-    if (!above && !below)
-        return "";
-    const where = above && below ? "above and below" : above ? "above" : "below";
-    return `[more content ${where} the viewport: scrollY=${top}, viewport ${viewport} / page ${page} px; scroll or use snapshot({ scope: "full_page" })]`;
 }
 function pageSnapshotOptionsError(message) {
     const signature = publicApiEntry("Page.snapshot")?.signature;
@@ -22935,6 +23534,2926 @@ function clearSpaceHostNavigationTimeouts(tracker, spaceId) {
     }
 }
 
+/**
+ * The JSON Schema subset plugin manifests use for `args` and `returns`.
+ *
+ * Plugins describe their inputs and outputs so the runtime can reject bad
+ * arguments before a plugin touches the site, and detect a site change when a
+ * plugin returns data that no longer has the promised shape. A full JSON
+ * Schema engine is not needed for that, and the SDK has no runtime
+ * dependencies besides acorn, so this file implements only the keywords
+ * below. Unknown keywords are ignored rather than rejected.
+ */
+/**
+ * Validate `value` and return every issue found. With `applyDefaults`, a
+ * missing object property that has a `default` is filled in on a copy, and
+ * the copy is returned as `value`.
+ */
+function validateJsonSchema(schema, value, { applyDefaults = false } = {}) {
+    const issues = [];
+    if (!schema)
+        return { value, issues };
+    const result = visit(schema, value, "$", issues, applyDefaults);
+    return { value: result, issues };
+}
+/** One-line description of the first issues, for error messages. */
+function formatSchemaIssues(issues, limit = 3) {
+    const shown = issues
+        .slice(0, limit)
+        .map((issue) => `${issue.path}: ${issue.message}`);
+    if (issues.length > limit)
+        shown.push(`${issues.length - limit} more`);
+    return shown.join("; ");
+}
+function visit(schema, value, path, issues, applyDefaults) {
+    if (schema.anyOf) {
+        const { anyOf, ...siblings } = schema;
+        // Defaults from sibling properties apply before the alternatives are
+        // checked: { mode = "ok" } satisfies anyOf [{ required: ["mode"] }].
+        const candidate = applyDefaults
+            ? visit(siblings, value, path, [], true)
+            : value;
+        let matched;
+        for (const option of anyOf) {
+            const nested = [];
+            const result = visit(option, candidate, path, nested, applyDefaults);
+            if (nested.length === 0) {
+                matched = { result };
+                break;
+            }
+        }
+        if (!matched) {
+            // "url or id": alternatives that only require fields read better as a list.
+            const alternatives = anyOf.every((option) => Array.isArray(option.required) && Object.keys(option).length === 1)
+                ? anyOf.map((option) => option.required.join(" and "))
+                : undefined;
+            issues.push({
+                path,
+                message: alternatives
+                    ? `needs ${alternatives.join(" or ")}`
+                    : "does not match any allowed shape",
+            });
+            return value;
+        }
+        // Sibling keywords still apply, to the value with the branch's defaults.
+        return visit(siblings, matched.result, path, issues, applyDefaults);
+    }
+    if (schema.type !== undefined) {
+        const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+        if (!types.some((type) => matchesType(type, value))) {
+            issues.push({
+                path,
+                message: `expected ${types.join(" or ")}, got ${describe(value)}`,
+            });
+            return value;
+        }
+    }
+    if (schema.const !== undefined && !sameJson(schema.const, value)) {
+        issues.push({ path, message: `must be ${JSON.stringify(schema.const)}` });
+    }
+    if (schema.enum && !schema.enum.some((option) => sameJson(option, value))) {
+        issues.push({
+            path,
+            message: `must be one of ${schema.enum.map((v) => JSON.stringify(v)).join(", ")}`,
+        });
+    }
+    if (typeof value === "string") {
+        // JSON Schema counts characters (code points), not UTF-16 units.
+        const length = [...value].length;
+        if (schema.minLength !== undefined && length < schema.minLength) {
+            issues.push({
+                path,
+                message: `must be at least ${schema.minLength} characters`,
+            });
+        }
+        if (schema.maxLength !== undefined && length > schema.maxLength) {
+            issues.push({
+                path,
+                message: `must be at most ${schema.maxLength} characters`,
+            });
+        }
+        if (schema.pattern !== undefined &&
+            !new RegExp(schema.pattern).test(value)) {
+            issues.push({ path, message: `must match /${schema.pattern}/` });
+        }
+    }
+    if (typeof value === "number") {
+        if (schema.minimum !== undefined && value < schema.minimum) {
+            issues.push({ path, message: `must be >= ${schema.minimum}` });
+        }
+        if (schema.maximum !== undefined && value > schema.maximum) {
+            issues.push({ path, message: `must be <= ${schema.maximum}` });
+        }
+    }
+    if (Array.isArray(value)) {
+        if (schema.minItems !== undefined && value.length < schema.minItems) {
+            issues.push({
+                path,
+                message: `must have at least ${schema.minItems} items`,
+            });
+        }
+        if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+            issues.push({
+                path,
+                message: `must have at most ${schema.maxItems} items`,
+            });
+        }
+        if (schema.items) {
+            const items = schema.items;
+            return value.map((item, index) => visit(items, item, `${path}[${index}]`, issues, applyDefaults));
+        }
+        return value;
+    }
+    if (isPlainObject(value)) {
+        const out = applyDefaults ? { ...value } : value;
+        const properties = schema.properties || {};
+        // Only own properties count: an inherited `constructor` is not a field.
+        const own = (name) => Object.hasOwn(value, name) ? value[name] : undefined;
+        for (const name of schema.required || []) {
+            if (own(name) === undefined &&
+                !(applyDefaults && properties[name]?.default !== undefined)) {
+                issues.push({ path: `${path}.${name}`, message: "is required" });
+            }
+        }
+        for (const [name, propertySchema] of Object.entries(properties)) {
+            const propertyPath = `${path}.${name}`;
+            if (own(name) === undefined) {
+                if (applyDefaults && propertySchema.default !== undefined) {
+                    // A default is an argument too: it must satisfy its own schema.
+                    out[name] = visit(propertySchema, structuredClone(propertySchema.default), `${propertyPath} (default)`, issues, applyDefaults);
+                }
+                continue;
+            }
+            const checked = visit(propertySchema, value[name], propertyPath, issues, applyDefaults);
+            // Without defaults validation is read-only: results may be frozen.
+            if (applyDefaults)
+                out[name] = checked;
+        }
+        if (schema.additionalProperties !== undefined) {
+            for (const name of Object.keys(value)) {
+                if (Object.hasOwn(properties, name))
+                    continue;
+                if (schema.additionalProperties === false) {
+                    const known = Object.keys(properties);
+                    issues.push({
+                        path: `${path}.${name}`,
+                        message: known.length
+                            ? `is not allowed (expected ${known.join(", ")})`
+                            : "is not allowed",
+                    });
+                }
+                else if (typeof schema.additionalProperties === "object") {
+                    const checked = visit(schema.additionalProperties, value[name], `${path}.${name}`, issues, applyDefaults);
+                    if (applyDefaults)
+                        out[name] = checked;
+                }
+            }
+        }
+        return out;
+    }
+    return value;
+}
+function matchesType(type, value) {
+    switch (type) {
+        case "string":
+            return typeof value === "string";
+        case "number":
+            return typeof value === "number" && Number.isFinite(value);
+        case "integer":
+            return Number.isInteger(value);
+        case "boolean":
+            return typeof value === "boolean";
+        case "object":
+            return isPlainObject(value);
+        case "array":
+            return Array.isArray(value);
+        case "null":
+            return value === null;
+        default:
+            return true;
+    }
+}
+function describe(value) {
+    if (value === null)
+        return "null";
+    if (Array.isArray(value))
+        return "array";
+    if (value === undefined)
+        return "nothing";
+    return typeof value;
+}
+/** JSON equality: object key order does not matter, array order does. */
+function sameJson(left, right) {
+    if (Array.isArray(left) || Array.isArray(right)) {
+        return (Array.isArray(left) &&
+            Array.isArray(right) &&
+            left.length === right.length &&
+            left.every((item, index) => sameJson(item, right[index])));
+    }
+    if (isPlainObject(left) && isPlainObject(right)) {
+        const keys = Object.keys(left);
+        return (keys.length === Object.keys(right).length &&
+            keys.every((key) => Object.hasOwn(right, key) && sameJson(left[key], right[key])));
+    }
+    return Object.is(left, right) || left === right;
+}
+function isPlainObject(value) {
+    return (value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        (Object.getPrototypeOf(value) === Object.prototype ||
+            Object.getPrototypeOf(value) === null));
+}
+/**
+ * Compact call shape for hints: `{ user?, limit? }`. Required properties have
+ * no question mark. Only top-level properties are shown.
+ */
+function schemaCallShape(schema) {
+    const properties = Object.keys(schema?.properties || {});
+    if (properties.length === 0)
+        return "{}";
+    const required = new Set(schema?.required || []);
+    return `{ ${properties
+        .map((name) => (required.has(name) ? name : `${name}?`))
+        .join(", ")} }`;
+}
+/**
+ * An executable call: required arguments with placeholder values, e.g.
+ * `await page.runPlugin("wikipedia/search", { query: "<query>" })`.
+ * Optional arguments are listed separately by schemaOptionalArgs().
+ */
+function schemaCallExample(ref, schema) {
+    const properties = schema?.properties || {};
+    const required = requiredForExample(schema).filter((name) => Object.hasOwn(properties, name));
+    const head = `await page.runPlugin(${JSON.stringify(ref)}`;
+    if (required.length === 0)
+        return `${head})`;
+    const fields = required.map((name) => `${/^[A-Za-z_$][\w$]*$/.test(name) ? name : JSON.stringify(name)}: ${placeholder(name, properties[name])}`);
+    return `${head}, { ${fields.join(", ")} })`;
+}
+/**
+ * Required arguments for an example call: `required`, plus the first
+ * alternative of an `anyOf` of requirements (e.g. "url or id" → url).
+ */
+function requiredForExample(schema) {
+    const alternative = schema?.anyOf?.find((option) => Array.isArray(option.required) && option.required.length > 0);
+    return [...(schema?.required || []), ...(alternative?.required || [])];
+}
+/** "limit = 20, lang" style list of optional arguments, or "". */
+function schemaOptionalArgs(schema) {
+    const required = new Set(requiredForExample(schema));
+    return Object.entries(schema?.properties || {})
+        .filter(([name]) => !required.has(name))
+        .map(([name, property]) => property.default === undefined
+        ? name
+        : `${name} = ${JSON.stringify(property.default)}`)
+        .join(", ");
+}
+function placeholder(name, schema) {
+    if (schema.default !== undefined)
+        return JSON.stringify(schema.default);
+    if (schema.enum?.length)
+        return JSON.stringify(schema.enum[0]);
+    const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+    switch (type) {
+        case "integer":
+        case "number":
+            return String(schema.minimum ?? 1);
+        case "boolean":
+            return "true";
+        case "array":
+            return "[]";
+        case "object":
+            return "{}";
+        default:
+            return JSON.stringify(`<${name}>`);
+    }
+}
+/**
+ * Compact result shape for hints, with every nested field:
+ * `{ user, posts[]: { id, author: { name, handle } } }`. Listing the fields
+ * of the items lets an Agent pick what it needs in its first call instead of
+ * printing the whole result to look at it. Schemas have no `$ref`, so the
+ * recursion ends.
+ */
+function schemaResultShape(schema) {
+    if (!schema)
+        return "any";
+    const shape = objectOrArray(schema);
+    if (shape?.type === "array") {
+        const inner = shape.schema.items
+            ? schemaResultShape(shape.schema.items)
+            : "any";
+        return `${inner}[]`;
+    }
+    if (shape?.type === "object")
+        return fieldsShape(shape.schema);
+    const type = Array.isArray(schema.type) ? schema.type[0] : schema.type;
+    return type || "any";
+}
+function fieldsShape(schema) {
+    return `{ ${Object.entries(schema.properties || {})
+        .map(([name, property]) => {
+        const shape = objectOrArray(property);
+        if (shape?.type === "array") {
+            const items = shape.schema.items && objectOrArray(shape.schema.items);
+            return items?.type === "object"
+                ? `${name}[]: ${fieldsShape(items.schema)}`
+                : `${name}[]`;
+        }
+        if (shape?.type === "object")
+            return `${name}: ${fieldsShape(shape.schema)}`;
+        return name;
+    })
+        .join(", ")} }`;
+}
+/**
+ * The object or array a schema describes, looking through a nullable type
+ * (`["object", "null"]`) or an `anyOf` branch.
+ */
+function objectOrArray(schema) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    if (types.includes("array"))
+        return { type: "array", schema };
+    if (types.includes("object") && schema.properties)
+        return { type: "object", schema };
+    for (const branch of schema.anyOf || []) {
+        const found = objectOrArray(branch);
+        if (found)
+            return found;
+    }
+    return undefined;
+}
+
+/**
+ * Plugin API generation this SDK implements. A plugin declares the generation
+ * it was written for in `engines.egoPluginApi`; the SDK runs plugins up to
+ * its own generation and skips newer ones.
+ */
+const PLUGIN_API_VERSION = 1;
+const MANIFEST_FILE = "ego-plugin.json";
+const ID_PATTERN = /^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*$/;
+const COMMAND_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
+/** Throw a readable error unless `value` is a usable plugin manifest. */
+/**
+ * A command entry as a bundle file name: "./x.mjs", "lib\\x.mjs" and
+ * "lib//x.mjs" name the files "x.mjs" and "lib/x.mjs".
+ */
+function entryFile(entry) {
+    return posix.normalize(entry.replace(/\\/g, "/"));
+}
+function validateManifest(value, source = MANIFEST_FILE) {
+    const fail = (message) => {
+        throw new Error(`invalid plugin manifest ${source}: ${message}`);
+    };
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+        fail("expected a JSON object");
+    }
+    const manifest = value;
+    if (typeof manifest.id !== "string" || !ID_PATTERN.test(manifest.id)) {
+        fail('id must be lowercase letters, digits, "-" and "." (for example "x" or "example.blog")');
+    }
+    if (typeof manifest.version !== "string" ||
+        !VERSION_PATTERN.test(manifest.version)) {
+        fail("version must be MAJOR.MINOR.PATCH");
+    }
+    if (!Array.isArray(manifest.domains) ||
+        manifest.domains.length === 0 ||
+        manifest.domains.some((domain) => typeof domain !== "string" ||
+            !/^[a-z0-9.-]+(?:\/[A-Za-z0-9._~-]+)*$/.test(domain))) {
+        fail("domains must be a non-empty array of lowercase hostnames, each optionally with a path prefix such as google.com/maps");
+    }
+    const api = manifest.engines?.egoPluginApi;
+    if (api !== undefined && (!Number.isInteger(api) || api < 1)) {
+        fail("engines.egoPluginApi must be a positive integer");
+    }
+    if (!manifest.commands ||
+        typeof manifest.commands !== "object" ||
+        Object.keys(manifest.commands).length === 0) {
+        fail("commands must declare at least one command");
+    }
+    for (const [name, command] of Object.entries(manifest.commands)) {
+        if (!COMMAND_PATTERN.test(name)) {
+            fail(`command name ${JSON.stringify(name)} must be lowercase letters, digits and "-"`);
+        }
+        if (!command || typeof command !== "object") {
+            fail(`command ${name} must be an object`);
+        }
+        if (typeof command.entry !== "string" ||
+            !/\.m?js$/.test(command.entry) ||
+            command.entry.startsWith("/") ||
+            command.entry.split(/[\\/]/).includes("..")) {
+            fail(`command ${name} entry must be a relative .js or .mjs path inside the plugin`);
+        }
+        if (typeof command.description !== "string" || !command.description) {
+            fail(`command ${name} needs a description`);
+        }
+        for (const key of ["args", "returns"]) {
+            const schema = command[key];
+            if (schema !== undefined && (typeof schema !== "object" || !schema)) {
+                fail(`command ${name} ${key} must be a JSON Schema object`);
+            }
+        }
+    }
+    return manifest;
+}
+function isApiCompatible(manifest) {
+    return (manifest.engines?.egoPluginApi ?? 1) <= PLUGIN_API_VERSION;
+}
+/** Why this runtime cannot run `manifest`, or undefined when it can. */
+function apiIncompatibility(manifest) {
+    if (isApiCompatible(manifest))
+        return undefined;
+    return `${manifest.id}@${manifest.version} needs plugin API ${manifest.engines?.egoPluginApi}; this ego-browser supports API ${PLUGIN_API_VERSION}`;
+}
+/** Compare MAJOR.MINOR.PATCH versions numerically. */
+function compareVersions(left, right) {
+    const a = left.split(".").map(Number);
+    const b = right.split(".").map(Number);
+    for (let index = 0; index < 3; index += 1) {
+        const difference = (a[index] || 0) - (b[index] || 0);
+        if (difference !== 0)
+            return Math.sign(difference);
+    }
+    return 0;
+}
+/**
+ * Content hash of a bundle. The same function hashes a downloaded bundle and
+ * an installed directory, so tampering with installed files is detectable.
+ * Keys are sorted so the hash does not depend on JSON formatting.
+ */
+function bundleIntegrity(bundle) {
+    const canonical = stableStringify({
+        format: bundle.format,
+        manifest: bundle.manifest,
+        files: bundle.files,
+    });
+    return `sha256-${createHash("sha256").update(canonical).digest("hex")}`;
+}
+function stableStringify(value) {
+    if (Array.isArray(value)) {
+        return `[${value.map(stableStringify).join(",")}]`;
+    }
+    if (value && typeof value === "object") {
+        return `{${Object.keys(value)
+            .sort()
+            .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+            .join(",")}}`;
+    }
+    return JSON.stringify(value);
+}
+/**
+ * True when the URL's host is a domain's host or a subdomain of it, and, for
+ * a domain with a path prefix (`google.com/maps`), its path is that prefix or
+ * below it. Sites such as Google Maps live under a path of a shared host,
+ * where a host-only domain would match every other site on it.
+ */
+function siteMatches(url, domains) {
+    const host = url.hostname.toLowerCase().replace(/\.$/, "");
+    return domains.some((domain) => {
+        const slash = domain.indexOf("/");
+        const domainHost = slash === -1 ? domain : domain.slice(0, slash);
+        if (host !== domainHost && !host.endsWith(`.${domainHost}`))
+            return false;
+        if (slash === -1)
+            return true;
+        const prefix = domain.slice(slash);
+        return url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+    });
+}
+/** A web URL, or undefined for non-web or unparsable URLs. */
+function webUrl(url) {
+    if (!url)
+        return undefined;
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return undefined;
+        }
+        return parsed;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Split `"x/timeline"` into plugin id and command name. */
+/** Throw unless `id` is a valid plugin id (also safe as a single path segment). */
+function assertPluginId(id, api) {
+    if (typeof id !== "string" || !ID_PATTERN.test(id)) {
+        throw new TypeError(`${api} expects a plugin id such as "x" or "example.blog", got ${JSON.stringify(id)}`);
+    }
+}
+function parseCommandRef(ref) {
+    if (typeof ref !== "string") {
+        throw new TypeError('page.runPlugin expects "pluginId/command" as its first argument, for example page.runPlugin("x/timeline", { user: "nasa" })');
+    }
+    const slash = ref.lastIndexOf("/");
+    const id = slash > 0 ? ref.slice(0, slash) : "";
+    const command = slash > 0 ? ref.slice(slash + 1) : "";
+    if (!ID_PATTERN.test(id) || !COMMAND_PATTERN.test(command)) {
+        throw new TypeError(`page.runPlugin expects "pluginId/command", got ${JSON.stringify(ref)}`);
+    }
+    return { id, command };
+}
+
+/**
+ * Structured plugin failures. Every code carries the next step an Agent should
+ * take, so a failed plugin call never leaves the Agent guessing whether to
+ * retry, ask the user, or fall back to hand-written page code.
+ */
+const PLUGIN_ERROR_CODES = [
+    "INVALID_ARGS",
+    "PLUGIN_NOT_FOUND",
+    "PLUGIN_INSTALL_FAILED",
+    "PLUGIN_BROKEN",
+    "SITE_CHANGED",
+    "NOT_LOGGED_IN",
+    "RATE_LIMITED",
+    "NOT_FOUND",
+    "TIMEOUT",
+    "PLUGINS_DISABLED",
+];
+const FALLBACK = "Fall back to page.snapshot() and hand-written page code for this task.";
+const NEXT_STEPS = {
+    INVALID_ARGS: "Fix the arguments and call the plugin again.",
+    PLUGIN_NOT_FOUND: `Run plugins(await page.url()) to list the plugins for this site, or ${lowerFirst(FALLBACK)}`,
+    PLUGIN_INSTALL_FAILED: `Retry later. ${FALLBACK}`,
+    PLUGIN_BROKEN: `Do not retry. ${FALLBACK}`,
+    SITE_CHANGED: `The site no longer matches this plugin and no fixed version is available yet. ${FALLBACK}`,
+    NOT_LOGGED_IN: "Ask the user to sign in to the site in this task space (hand off with task.handOff()), then call the plugin again.",
+    RATE_LIMITED: "The site is throttling requests. Wait a few minutes or reduce the limit, then retry.",
+    NOT_FOUND: "The requested item does not exist on the site. Check the input with the user.",
+    PLUGINS_DISABLED: `Do not retry. ${FALLBACK}`,
+    TIMEOUT: `Retry once with a smaller limit or a larger { timeout }. If it times out again, ${lowerFirst(FALLBACK)}`,
+};
+class PluginError extends Error {
+    code;
+    plugin;
+    nextStep;
+    details;
+    constructor(code, message, options = {}) {
+        const nextStep = options.nextStep || NEXT_STEPS[code] || FALLBACK;
+        const prefix = options.plugin ? `[${options.plugin}] ` : "";
+        super(`${prefix}${code}: ${message}\nNext: ${nextStep}`, {
+            cause: options.cause,
+        });
+        this.name = "PluginError";
+        this.code = code;
+        this.plugin = options.plugin;
+        this.nextStep = nextStep;
+        this.details = options.details;
+    }
+}
+/** Re-label an error a plugin threw with the command that threw it. */
+const HARD_STOP_CODES = new Set([
+    "EGO_TASK_SPACE_USER_IN_CONTROL",
+    "EGO_TASK_SPACE_INACTIVE",
+]);
+function isHardStopError(error) {
+    const code = error?.error_code;
+    return typeof code === "string" && HARD_STOP_CODES.has(code);
+}
+function attributePluginError(error, plugin) {
+    // The user took control of the space, or it is no longer the Agent's: that
+    // stops the whole task, not just the plugin. Keep the original error, whose
+    // message tells the Agent to wait for the user.
+    if (isHardStopError(error))
+        return error;
+    if (error instanceof PluginError) {
+        if (error.plugin === plugin)
+            return error;
+        return new PluginError(error.code, stripDecorations(error.message), {
+            plugin,
+            nextStep: error.nextStep,
+            details: error.details,
+            cause: error.cause,
+        });
+    }
+    // Plugins may throw plain errors carrying a known code, so they do not
+    // need to import anything from the SDK.
+    const code = error?.code;
+    if (typeof code === "string" &&
+        PLUGIN_ERROR_CODES.includes(code)) {
+        return new PluginError(code, error.message || code, { plugin, cause: error });
+    }
+    return new PluginError("PLUGIN_BROKEN", `the plugin threw ${error?.stack || String(error)}`, { plugin, cause: error });
+}
+function stripDecorations(message) {
+    return message
+        .replace(/^\[[^\]]+\] /, "")
+        .replace(/^[A-Z_]+: /, "")
+        .replace(/\nNext: [\s\S]*$/, "");
+}
+function lowerFirst(text) {
+    return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
+/**
+ * On-disk plugin state:
+ *
+ *   ~/.ego-browser/plugins/
+ *     package.json                 {"type":"module"} so .js entries load as ESM
+ *     installed/<id>/<version>/    one directory per installed version
+ *     local/<any>/ego-plugin.json  plugins under development or cloned by hand
+ *     lock.json                    active version, source, integrity, pin
+ *     index-cache.json             last official index fetched from the network
+ *
+ * Every function here is synchronous or a short network call; nothing keeps
+ * the short-lived round process alive after it returns.
+ */
+// Published from citrolabs/ego-plugins by its Pages workflow; bundle paths in
+// the index resolve against this URL.
+const DEFAULT_OFFICIAL_INDEX_URL = "https://plugins.ego.app/index.json";
+const INDEX_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/**
+ * The SDK ships no copy of the official plugins, so a failed fetch is retried
+ * sooner than a successful one is refreshed: the index may be all there is.
+ */
+const INDEX_RETRY_MS = 10 * 60 * 1000;
+const MAX_BUNDLE_BYTES = 2 * 1024 * 1024;
+function pluginPaths(home = pluginHomeDir()) {
+    return {
+        home,
+        installed: join(home, "installed"),
+        local: join(home, "local"),
+        lock: join(home, "lock.json"),
+        indexCache: join(home, "index-cache.json"),
+        hints: join(home, "hints-seen.json"),
+        maintenance: join(home, "maintenance.json"),
+        localSnapshots: join(home, "cache", "local"),
+    };
+}
+function ensureHome() {
+    const paths = pluginPaths();
+    mkdirSync(paths.installed, { recursive: true });
+    mkdirSync(paths.local, { recursive: true });
+    const packageJson = join(paths.home, "package.json");
+    if (!existsSync(packageJson)) {
+        writeFileSync(packageJson, '{ "type": "module" }\n');
+    }
+    return paths;
+}
+function readJsonFile(path) {
+    try {
+        return JSON.parse(readFileSync(path, "utf8"));
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Write through a temporary file so a crash never leaves half a JSON file. */
+function writeJsonFile(path, value) {
+    mkdirSync(dirname(path), { recursive: true });
+    const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
+    renameSync(temporary, path);
+}
+function readLock() {
+    const lock = readJsonFile(pluginPaths().lock);
+    // Records without a prototype: a plugin id such as "constructor" must
+    // never resolve to an inherited property.
+    const plugins = Object.create(null);
+    if (!lock || lock.format !== 1 || typeof lock.plugins !== "object") {
+        return { format: 1, plugins };
+    }
+    return { ...lock, plugins: Object.assign(plugins, lock.plugins) };
+}
+function writeLock(lock) {
+    ensureHome();
+    writeJsonFile(pluginPaths().lock, lock);
+}
+const STORE_LOCK_WAIT_MS = 15_000;
+const STORE_LOCK_STALE_MS = 60_000;
+let storeLockDepth = 0;
+/**
+ * Run `fn` while holding the plugin store lock, so concurrent ego-browser
+ * processes cannot interleave lockfile read-modify-writes or install and
+ * prune the same plugin directory at once. `fn` must be synchronous: the
+ * lock is a directory and a crashed holder is only cleared after it is
+ * STORE_LOCK_STALE_MS old. Reentrant within one process. Waiting blocks
+ * the event loop; `waitMs: 0` fails at once when another process holds it.
+ */
+function withStoreLock(fn, { waitMs = STORE_LOCK_WAIT_MS } = {}) {
+    if (storeLockDepth > 0) {
+        storeLockDepth += 1;
+        try {
+            return fn();
+        }
+        finally {
+            storeLockDepth -= 1;
+        }
+    }
+    ensureHome();
+    const path = `${pluginPaths().lock}.lock`;
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+        try {
+            mkdirSync(path);
+            break;
+        }
+        catch (error) {
+            if (error.code !== "EEXIST")
+                throw error;
+            try {
+                if (Date.now() - statSync(path).mtimeMs > STORE_LOCK_STALE_MS) {
+                    rmSync(path, { recursive: true, force: true });
+                    continue;
+                }
+            }
+            catch {
+                continue;
+            }
+            if (Date.now() >= deadline) {
+                throw new Error(`the plugin store is locked by another ego-browser process (${path})`);
+            }
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+        }
+    }
+    storeLockDepth = 1;
+    try {
+        return fn();
+    }
+    finally {
+        storeLockDepth = 0;
+        rmSync(path, { recursive: true, force: true });
+    }
+}
+// ---------------------------------------------------------------------------
+// Official index
+function officialIndexUrl() {
+    const configured = process.env.EGO_BROWSER_PLUGIN_INDEX;
+    if (configured === undefined || configured === "") {
+        return DEFAULT_OFFICIAL_INDEX_URL;
+    }
+    if (["0", "off", "false", "none"].includes(configured.toLowerCase())) {
+        return undefined;
+    }
+    return configured;
+}
+function readIndexCache() {
+    return readJsonFile(pluginPaths().indexCache) || {};
+}
+/**
+ * True when the official index is due: 24 hours after a successful fetch, or
+ * 10 minutes after a failed one.
+ */
+function officialIndexIsStale(now = Date.now()) {
+    if (!officialIndexUrl())
+        return false;
+    const cache = readIndexCache();
+    if (cache.url !== officialIndexUrl() || !cache.attemptedAt)
+        return true;
+    const maxAge = cache.error ? INDEX_RETRY_MS : INDEX_MAX_AGE_MS;
+    return now - cache.attemptedAt > maxAge;
+}
+/**
+ * Why no official index is available, when none was ever fetched; used to
+ * tell "not published" apart from "could not be checked".
+ */
+function officialIndexUnavailable() {
+    const url = officialIndexUrl();
+    if (!url)
+        return "the official plugin index is disabled";
+    const cache = readIndexCache();
+    if (cache.url === url && cache.index)
+        return undefined;
+    return cache.url === url && cache.error
+        ? `the official plugin index could not be fetched (${cache.error})`
+        : "the official plugin index has not been fetched yet";
+}
+/**
+ * Fetch the network index and cache it. Failures are recorded and swallowed:
+ * the previous cache keeps working offline, and the attempt timestamp keeps
+ * every round from retrying a dead network.
+ */
+async function refreshOfficialIndex(timeoutMs) {
+    const url = officialIndexUrl();
+    if (!url)
+        return { ok: false, error: "the official index is disabled" };
+    const attemptedAt = Date.now();
+    // Another process may refresh while this one waits on the network: every
+    // write re-reads the cache under the store lock and never replaces a newer
+    // successful index (it may list newer versions or fewer plugins).
+    const update = (change) => {
+        try {
+            withStoreLock(() => {
+                const current = readIndexCache();
+                writeJsonFile(pluginPaths().indexCache, change(current.url === url ? current : {}));
+            });
+        }
+        catch {
+            // A read-only home only loses the retry throttle.
+        }
+    };
+    try {
+        const text = await readUrlText(url, timeoutMs);
+        const index = parseIndex(JSON.parse(text), url);
+        const fetchedAt = Date.now();
+        // Order by when each request started: a slow, older response must not
+        // replace one requested later (it may lack newer revocations).
+        update((current) => (current.requestedAt ?? current.fetchedAt ?? 0) > attemptedAt
+            ? current
+            : { url, attemptedAt, requestedAt: attemptedAt, fetchedAt, index });
+        return { ok: true };
+    }
+    catch (error) {
+        const message = error?.message || String(error);
+        update((current) => ({
+            ...current,
+            url,
+            attemptedAt: Math.max(current.attemptedAt ?? 0, attemptedAt),
+            error: message,
+        }));
+        return { ok: false, error: message };
+    }
+}
+/** The official index from the last successful fetch. */
+function loadOfficialCatalog() {
+    const catalog = { plugins: new Map(), indexed: false };
+    const cache = readIndexCache();
+    if (!cache.index || !cache.url || cache.url !== officialIndexUrl()) {
+        return catalog;
+    }
+    catalog.indexed = true;
+    const base = toUrl(cache.url);
+    for (const plugin of cache.index.plugins) {
+        catalog.plugins.set(plugin.id, {
+            ...plugin,
+            versions: plugin.versions.map((version) => ({
+                ...version,
+                bundleUrl: new URL(version.bundle, base).href,
+            })),
+        });
+    }
+    return catalog;
+}
+function parseIndex(value, source) {
+    const index = value;
+    if (!index || index.format !== 1 || !Array.isArray(index.plugins)) {
+        throw new Error(`${source} is not a plugin index (format 1)`);
+    }
+    for (const plugin of index.plugins) {
+        if (typeof plugin?.id !== "string" || !Array.isArray(plugin.versions)) {
+            throw new Error(`${source} has an invalid plugin entry`);
+        }
+        for (const version of plugin.versions) {
+            validateManifest(version.manifest, `${source} ${plugin.id}@${version.version}`);
+        }
+        plugin.versions.sort((a, b) => compareVersions(b.version, a.version));
+    }
+    return index;
+}
+/** Newest published version this SDK can run, or exactly `exact`. */
+function pickOfficialVersion(catalog, id, { exact } = {}) {
+    const plugin = catalog.plugins.get(id);
+    if (!plugin)
+        return undefined;
+    return plugin.versions.find((version) => isApiCompatible(version.manifest) &&
+        (exact === undefined || version.version === exact));
+}
+async function downloadOfficialBundle(version, timeoutMs) {
+    const url = version.bundleUrl;
+    const bundle = parseBundle(await readUrlText(url, timeoutMs), url);
+    if (bundleIntegrity(bundle) !== version.integrity) {
+        throw new Error(`${url} does not match the integrity recorded in the official index`);
+    }
+    return bundle;
+}
+/**
+ * Directory of one installed bundle. The name includes a prefix of the
+ * integrity hash: Node caches ES modules by URL for the life of the process,
+ * so a reinstall with the same version but different files must land at a new
+ * path for its entry and shared modules to load fresh.
+ */
+function installedVersionDir(id, version, integrity) {
+    return join(pluginPaths().installed, id, installedDirName(version, integrity));
+}
+function installedDirName(version, integrity) {
+    return `${version}+${integrity.replace(/^sha256-/, "").slice(0, 16)}`;
+}
+/** Install a bundle as the active version of its plugin. */
+function installBundle(bundle, options) {
+    return installBundleIf(bundle, options, undefined);
+}
+/**
+ * Install unless the plugin's lockfile entry changed since the caller decided
+ * to install (`expect`), for example an update or removal by another round while
+ * the bundle downloaded. Returns undefined and changes nothing in that case.
+ */
+function installBundleIf(bundle, { source, origin }, expect) {
+    ensureHome();
+    const { id, version } = bundle.manifest;
+    const integrity = bundleIntegrity(bundle);
+    const target = installedVersionDir(id, version, integrity);
+    // Stage outside installed/: another process pruning installed/<id>/ under
+    // the store lock must not delete a bundle still being written. The staging
+    // directory itself is never removed, so concurrent installs cannot race on
+    // creating and removing it.
+    const staging = join(pluginPaths().home, ".staging", `${id}-${process.pid}-${Date.now()}`);
+    rmSync(staging, { recursive: true, force: true });
+    try {
+        writeStaging(staging, bundle);
+    }
+    catch (error) {
+        rmSync(staging, { recursive: true, force: true });
+        throw error;
+    }
+    return withStoreLock(() => {
+        if (expect !== undefined) {
+            const lock = readLock();
+            const current = lock.plugins[id];
+            // An automatic first install also yields to a removal made meanwhile.
+            const unchanged = expect === null
+                ? current === undefined && !lock.removed?.includes(id)
+                : current !== undefined &&
+                    current.version === expect.version &&
+                    current.integrity === expect.integrity;
+            if (!unchanged) {
+                rmSync(staging, { recursive: true, force: true });
+                return undefined;
+            }
+        }
+        if (installedDirIntact(target, integrity)) {
+            // Another round already installed this exact bundle and may be loading
+            // it now; keep that directory instead of replacing it underneath.
+            rmSync(staging, { recursive: true, force: true });
+        }
+        else {
+            // Damaged or absent: swap the new copy in with renames, so a reader sees
+            // either the old directory or the complete new one, not a partial one.
+            const old = `${target}.old-${process.pid}-${Date.now()}`;
+            mkdirSync(dirname(target), { recursive: true });
+            if (existsSync(target))
+                renameSync(target, old);
+            renameSync(staging, target);
+            rmSync(old, { recursive: true, force: true });
+        }
+        const lock = readLock();
+        const current = lock.plugins[id];
+        const entry = {
+            version,
+            source,
+            integrity,
+            origin: origin ?? current?.origin,
+            // The replaced content stays on disk (pruning keeps it) while a round
+            // that loaded it may still be running.
+            previous: current &&
+                (current.version !== version || current.integrity !== integrity)
+                ? { version: current.version, integrity: current.integrity }
+                : current?.previous,
+            installedAt: new Date().toISOString(),
+        };
+        if (!entry.origin)
+            delete entry.origin;
+        if (!entry.previous)
+            delete entry.previous;
+        lock.plugins[id] = entry;
+        if (lock.removed)
+            lock.removed = lock.removed.filter((name) => name !== id);
+        writeLock(lock);
+        pruneVersions(id, [
+            installedDirName(version, integrity),
+            entry.previous &&
+                installedDirName(entry.previous.version, entry.previous.integrity),
+        ]);
+        return entry;
+    });
+}
+function installedDirIntact(dir, integrity) {
+    try {
+        return bundleIntegrity(bundleFromDirectory(dir)) === integrity;
+    }
+    catch {
+        return false;
+    }
+}
+function writeStaging(staging, bundle) {
+    for (const [path, content] of Object.entries(bundle.files)) {
+        const destination = resolve(staging, path);
+        if (!destination.startsWith(staging + sep)) {
+            throw new Error(`bundle file ${path} escapes the plugin directory`);
+        }
+        mkdirSync(dirname(destination), { recursive: true });
+        writeFileSync(destination, content);
+    }
+    writeFileSync(join(staging, MANIFEST_FILE), `${JSON.stringify(bundle.manifest, null, 2)}\n`);
+}
+const LOCAL_SNAPSHOTS_KEPT = 3;
+function pruneLocalSnapshots(root) {
+    // Keep a few recent copies, and any copy used within the grace period: a
+    // command in this or another process may still import from it.
+    const entries = readdirSync(root)
+        .filter((name) => !name.includes(".staging-"))
+        .map((name) => ({ name, time: statSync(join(root, name)).mtimeMs }))
+        .sort((a, b) => b.time - a.time);
+    for (const { name, time } of entries.slice(LOCAL_SNAPSHOTS_KEPT)) {
+        if (Date.now() - time < PRUNE_GRACE_MS)
+            continue;
+        rmSync(join(root, name), { recursive: true, force: true });
+    }
+}
+/**
+ * Copy a local plugin to a directory named by its content and return it.
+ * Node caches ES modules by URL for the life of the process, so loading the
+ * copy is what makes an edit to any file of the plugin, including modules its
+ * entries import, take effect in the same process. Only the files a bundle
+ * would contain are copied.
+ */
+function snapshotLocalPlugin(dir) {
+    const bundle = bundleFromDirectory(dir);
+    const integrity = bundleIntegrity(bundle);
+    const root = join(pluginPaths().localSnapshots, bundle.manifest.id);
+    const target = join(root, integrity.replace(/^sha256-/, "").slice(0, 16));
+    if (existsSync(join(target, MANIFEST_FILE))) {
+        markInstalledDirUsed(target);
+        return target;
+    }
+    const staging = `${target}.staging-${process.pid}-${Date.now()}`;
+    try {
+        writeStaging(staging, bundle);
+        // Publish under the store lock and recheck: another process may have
+        // published the same content meanwhile, and may be importing from it.
+        withStoreLock(() => {
+            if (existsSync(join(target, MANIFEST_FILE))) {
+                markInstalledDirUsed(target);
+                return;
+            }
+            rmSync(target, { recursive: true, force: true });
+            renameSync(staging, target);
+            pruneLocalSnapshots(root);
+        });
+    }
+    finally {
+        rmSync(staging, { recursive: true, force: true });
+    }
+    return target;
+}
+/** Keep the active and the rollback version; drop older ones. */
+function pruneVersions(id, keep) {
+    const dir = join(pluginPaths().installed, id);
+    let names = [];
+    try {
+        names = readdirSync(dir);
+    }
+    catch {
+        return;
+    }
+    for (const name of names) {
+        if (keep.includes(name))
+            continue;
+        const path = join(dir, name);
+        // A call in this or another process may still be running this version
+        // (and import from it); keep it until it has been unused for a while.
+        try {
+            if (Date.now() - statSync(path).mtimeMs < PRUNE_GRACE_MS)
+                continue;
+        }
+        catch {
+            continue;
+        }
+        rmSync(path, { recursive: true, force: true });
+    }
+}
+/** How long a replaced version stays after it was last installed or run. */
+const PRUNE_GRACE_MS = 60 * 60_000;
+/** Record that a version is in use, so pruning keeps it for a while. */
+function markInstalledDirUsed(dir) {
+    try {
+        const now = new Date();
+        utimesSync(dir, now, now);
+    }
+    catch {
+        // Best effort: a read-only store only loses the grace period.
+    }
+}
+function removeInstalled(id) {
+    assertPluginId(id, "removePlugin");
+    const root = resolve(pluginPaths().installed);
+    const dir = resolve(root, id);
+    if (dirname(dir) !== root) {
+        throw new TypeError(`removePlugin refuses to delete ${dir}`);
+    }
+    return withStoreLock(() => {
+        const lock = readLock();
+        const existed = Boolean(lock.plugins[id]);
+        // Background maintenance installs every official plugin; remember that
+        // the user did not want this one, also before its first download.
+        // Without a fetched index the id cannot be checked; record the intent,
+        // which only ever keeps maintenance from installing that id.
+        const official = lock.plugins[id]
+            ? lock.plugins[id].source === "official"
+            : Boolean(officialIndexUnavailable()) ||
+                loadOfficialCatalog().plugins.has(id);
+        if (official) {
+            lock.removed = [...new Set([...(lock.removed || []), id])];
+        }
+        delete lock.plugins[id];
+        writeLock(lock);
+        rmSync(dir, { recursive: true, force: true });
+        return existed;
+    });
+}
+/**
+ * Whether an installed official plugin was delisted: removing a plugin from
+ * the official index removes it from every client. Decided only from a
+ * fetched index, so an unreachable or disabled index never delists.
+ */
+function isDelisted(catalog, id, entry) {
+    return (entry?.source === "official" && catalog.indexed && !catalog.plugins.has(id));
+}
+/**
+ * Uninstall a delisted official plugin if the lock still records the entry
+ * that was examined. Unlike removePlugin(), it does not record the id as
+ * removed by the user, so the plugin installs again if the index lists it.
+ */
+function uninstallDelisted(id, examined) {
+    assertPluginId(id, "uninstallDelisted");
+    const root = resolve(pluginPaths().installed);
+    const dir = resolve(root, id);
+    if (dirname(dir) !== root) {
+        throw new TypeError(`uninstallDelisted refuses to delete ${dir}`);
+    }
+    return withStoreLock(() => {
+        const lock = readLock();
+        const current = lock.plugins[id];
+        if (!current ||
+            current.source !== examined.source ||
+            current.version !== examined.version ||
+            current.integrity !== examined.integrity) {
+            return false;
+        }
+        delete lock.plugins[id];
+        writeLock(lock);
+        rmSync(dir, { recursive: true, force: true });
+        return true;
+    });
+}
+/** Read an installed version back as a bundle to verify its integrity. */
+function readInstalledBundle(id, version, integrity) {
+    return bundleFromDirectory(installedVersionDir(id, version, integrity));
+}
+function resolveInstalled(id) {
+    const entry = readLock().plugins[id];
+    if (!entry)
+        return undefined;
+    const dir = installedVersionDir(id, entry.version, entry.integrity);
+    const manifest = readJsonFile(join(dir, MANIFEST_FILE));
+    if (!manifest) {
+        throw new Error(`${join(dir, MANIFEST_FILE)} is missing or unreadable`);
+    }
+    const validated = validateManifest(manifest, join(dir, MANIFEST_FILE));
+    // The lockfile, not the installed files, says what is installed: a manifest
+    // edited to another id or version is damage to repair, not an upgrade.
+    if (validated.id !== id || validated.version !== entry.version) {
+        throw new Error(`${join(dir, MANIFEST_FILE)} declares ${validated.id}@${validated.version}, but ${id}@${entry.version} is installed`);
+    }
+    return {
+        manifest: validated,
+        dir,
+        source: entry.source,
+        integrity: entry.integrity,
+        lock: entry,
+    };
+}
+/** Plugins under local/: one plugin per child directory, loaded as-is. */
+function scanLocalPlugins() {
+    const scan = { plugins: [], errors: [] };
+    const root = pluginPaths().local;
+    let names = [];
+    try {
+        names = readdirSync(root);
+    }
+    catch {
+        return scan;
+    }
+    const seen = new Map();
+    for (const name of names.sort()) {
+        if (name.startsWith("."))
+            continue;
+        const dir = join(root, name);
+        const manifestPath = join(dir, MANIFEST_FILE);
+        if (!existsSync(manifestPath))
+            continue;
+        try {
+            const manifest = validateManifest(JSON.parse(readFileSync(manifestPath, "utf8")), manifestPath);
+            const duplicate = seen.get(manifest.id);
+            if (duplicate) {
+                throw new Error(`plugin id ${manifest.id} is also defined in ${duplicate}; plugin ids must be unique`);
+            }
+            seen.set(manifest.id, dir);
+            scan.plugins.push({ manifest, dir, source: "local" });
+        }
+        catch (error) {
+            scan.errors.push({ dir, error: error.message });
+        }
+    }
+    return scan;
+}
+// ---------------------------------------------------------------------------
+// Bundles from directories, URLs and Git
+const SKIPPED_NAMES = new Set(["node_modules", ".git", "test", "tests"]);
+const BUNDLE_FILE = /\.(m?js|json|txt)$/;
+/**
+ * Whether a bundle path is one a plugin bundle contains. The same rule
+ * selects files from a directory and checks downloaded bundles, so an
+ * installed bundle always re-hashes to its recorded integrity.
+ */
+function isBundlePath(name) {
+    const parts = name.split("/");
+    return (name !== MANIFEST_FILE &&
+        BUNDLE_FILE.test(name) &&
+        parts.every((part) => part !== "" &&
+            part !== ".." &&
+            !part.startsWith(".") &&
+            !SKIPPED_NAMES.has(part)));
+}
+function bundleFromDirectory(dir) {
+    const manifestPath = join(dir, MANIFEST_FILE);
+    if (!existsSync(manifestPath)) {
+        throw new Error(`${dir} has no ${MANIFEST_FILE}`);
+    }
+    const manifest = validateManifest(JSON.parse(readFileSync(manifestPath, "utf8")), manifestPath);
+    const files = {};
+    let total = 0;
+    const walk = (current) => {
+        for (const entry of readdirSync(current, { withFileTypes: true })) {
+            if (entry.name.startsWith(".") || SKIPPED_NAMES.has(entry.name))
+                continue;
+            const path = join(current, entry.name);
+            if (entry.isDirectory()) {
+                walk(path);
+                continue;
+            }
+            if (!entry.isFile())
+                continue;
+            const name = relative(dir, path).split(sep).join("/");
+            if (!isBundlePath(name))
+                continue;
+            total += statSync(path).size;
+            if (total > MAX_BUNDLE_BYTES) {
+                throw new Error(`${dir} is larger than ${MAX_BUNDLE_BYTES} bytes`);
+            }
+            files[name] = readFileSync(path, "utf8");
+        }
+    };
+    walk(dir);
+    for (const [name, command] of Object.entries(manifest.commands)) {
+        if (files[entryFile(command.entry)] === undefined) {
+            throw new Error(`${manifestPath}: command ${name} entry ${command.entry} does not exist`);
+        }
+    }
+    return { format: 1, manifest, files };
+}
+function parseBundle(text, source) {
+    if (text.length > MAX_BUNDLE_BYTES * 2) {
+        throw new Error(`${source} is too large for a plugin bundle`);
+    }
+    const bundle = JSON.parse(text);
+    if (!bundle || bundle.format !== 1 || typeof bundle.files !== "object") {
+        throw new Error(`${source} is not a plugin bundle (format 1)`);
+    }
+    validateManifest(bundle.manifest, source);
+    for (const [name, content] of Object.entries(bundle.files)) {
+        if (!isBundlePath(name) || typeof content !== "string") {
+            throw new Error(`${source}: ${JSON.stringify(name)} is not a file a plugin bundle may contain (.js, .mjs, .json, .md, .txt outside hidden and test directories)`);
+        }
+    }
+    // The same limit bundleFromDirectory() applies when the installed copy is
+    // verified: a larger bundle would install and then never run.
+    let total = 0;
+    for (const content of Object.values(bundle.files)) {
+        total += Buffer.byteLength(content, "utf8");
+    }
+    if (total > MAX_BUNDLE_BYTES) {
+        throw new Error(`${source} is larger than ${MAX_BUNDLE_BYTES} bytes`);
+    }
+    for (const [name, command] of Object.entries(bundle.manifest.commands)) {
+        if (typeof bundle.files[entryFile(command.entry)] !== "string") {
+            throw new Error(`${source}: command ${name} entry ${command.entry} is missing`);
+        }
+    }
+    return bundle;
+}
+/** Classify a third-party install source string. */
+function parseThirdPartyOrigin(source) {
+    const github = /^github:([\w.-]+)\/([\w.-]+)((?:\/[\w.-]+)*)(?:#(.+))?$/.exec(source);
+    if (github) {
+        return {
+            kind: "git",
+            url: `https://github.com/${github[1]}/${github[2]}.git`,
+            subdir: github[3] ? github[3].slice(1) : undefined,
+            ref: github[4],
+        };
+    }
+    if (/^git\+/.test(source) || /\.git(#.*)?$/.test(source)) {
+        const [url, ref] = source.replace(/^git\+/, "").split("#");
+        return { kind: "git", url, ref };
+    }
+    if (/^https?:\/\//.test(source)) {
+        const repo = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)\/?$/.exec(source);
+        if (repo) {
+            return {
+                kind: "git",
+                url: `https://github.com/${repo[1]}/${repo[2]}.git`,
+            };
+        }
+        return { kind: "bundle", url: source };
+    }
+    if (source.startsWith("file:")) {
+        return { kind: "directory", path: fileURLToPath(source) };
+    }
+    const expanded = source.startsWith("~")
+        ? join(process.env.HOME || process.env.USERPROFILE || "", source.slice(1))
+        : source;
+    if (isAbsolute(expanded))
+        return { kind: "directory", path: expanded };
+    throw new Error(`cannot install ${JSON.stringify(source)}: use an official plugin id, an absolute directory path, a bundle URL, a .git URL, or github:owner/repo[/path][#ref]`);
+}
+async function bundleFromOrigin(origin, timeoutMs) {
+    if (origin.kind === "directory")
+        return bundleFromDirectory(origin.path);
+    if (origin.kind === "bundle") {
+        return parseBundle(await readUrlText(origin.url, timeoutMs), origin.url);
+    }
+    const work = await mkdtemp(join(tmpdir(), "ego-plugin-"));
+    try {
+        const args = ["clone", "--depth", "1"];
+        if (origin.ref)
+            args.push("--branch", origin.ref);
+        args.push(origin.url, join(work, "repo"));
+        await promisify(execFile)("git", args, { timeout: timeoutMs });
+        return bundleFromDirectory(join(work, "repo", origin.subdir || ""));
+    }
+    finally {
+        rmSync(work, { recursive: true, force: true });
+    }
+}
+// ---------------------------------------------------------------------------
+async function readUrlText(url, timeoutMs) {
+    if (url.startsWith("file:"))
+        return readFileSync(fileURLToPath(url), "utf8");
+    if (isAbsolute(url))
+        return readFileSync(url, "utf8");
+    const response = await fetch(url, {
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { accept: "application/json" },
+    });
+    if (!response.ok) {
+        throw new Error(`GET ${url} failed: HTTP ${response.status}`);
+    }
+    return response.text();
+}
+function toUrl(location) {
+    return isAbsolute(location) ? pathToFileURL(location).href : location;
+}
+/** Wrap install-path failures so callers always see the plugin error format. */
+function installFailure(id, error) {
+    if (error instanceof PluginError)
+        return error;
+    return new PluginError("PLUGIN_INSTALL_FAILED", `could not install ${id}: ${error?.message || String(error)}`, { plugin: id, cause: error });
+}
+/** True when an installed version's files still hash to its integrity. */
+function installedBundleIntact(id, entry) {
+    try {
+        return (bundleIntegrity(readInstalledBundle(id, entry.version, entry.integrity)) === entry.integrity);
+    }
+    catch {
+        return false;
+    }
+}
+
+/**
+ * Every plugin visible to this SDK. Precedence: local directory, then the
+ * installed version, then the newest official version not yet installed.
+ */
+function knownPlugins() {
+    const catalog = loadOfficialCatalog();
+    const lock = readLock();
+    const local = scanLocalPlugins();
+    const out = new Map();
+    for (const plugin of local.plugins) {
+        out.set(plugin.manifest.id, {
+            id: plugin.manifest.id,
+            source: "local",
+            installed: true,
+            manifest: plugin.manifest,
+            installedVersion: plugin.manifest.version,
+            dir: plugin.dir,
+        });
+    }
+    for (const id of Object.keys(lock.plugins)) {
+        if (out.has(id))
+            continue;
+        const entry = lock.plugins[id];
+        // Delisted from the official index: not offered, and maintenance
+        // uninstalls it.
+        if (isDelisted(catalog, id, entry))
+            continue;
+        let installed;
+        let error;
+        try {
+            installed = resolveInstalled(id);
+            if (!installed)
+                error = "installed files are missing; run updatePlugin()";
+        }
+        catch (cause) {
+            error = cause.message;
+        }
+        out.set(id, {
+            id,
+            source: entry.source,
+            installed: true,
+            manifest: installed?.manifest,
+            installedVersion: entry.version,
+            latestVersion: entry.source === "official"
+                ? pickOfficialVersion(catalog, id)?.version
+                : undefined,
+            dir: installed?.dir,
+            error,
+        });
+    }
+    for (const id of catalog.plugins.keys()) {
+        if (out.has(id))
+            continue;
+        const latest = pickOfficialVersion(catalog, id);
+        if (!latest)
+            continue;
+        out.set(id, {
+            id,
+            source: "official",
+            installed: false,
+            manifest: latest.manifest,
+            latestVersion: latest.version,
+        });
+    }
+    const scanErrors = local.errors.map((entry) => ({
+        id: entry.dir,
+        source: "local",
+        installed: false,
+        dir: entry.dir,
+        error: entry.error,
+    }));
+    return [...out.values(), ...scanErrors];
+}
+function describePlugin(plugin) {
+    const manifest = plugin.manifest;
+    const info = {
+        id: plugin.id,
+        name: manifest?.name,
+        description: manifest?.description,
+        source: plugin.source,
+        installed: plugin.installed,
+        version: plugin.installedVersion,
+        latestVersion: plugin.latestVersion && plugin.latestVersion !== plugin.installedVersion
+            ? plugin.latestVersion
+            : undefined,
+        domains: manifest?.domains || [],
+        commands: Object.entries(manifest?.commands || {}).map(([name, command]) => ({
+            ref: `${plugin.id}/${name}`,
+            call: schemaCallExample(`${plugin.id}/${name}`, command.args),
+            optional: schemaOptionalArgs(command.args),
+            returns: schemaResultShape(command.returns),
+            description: command.description,
+            // Only an explicit declaration counts, as for SITE_CHANGED retries.
+            readOnly: command.readOnly === true,
+            args: command.args?.properties,
+        })),
+        error: plugin.error,
+        dir: plugin.source === "local" ? plugin.dir : undefined,
+    };
+    for (const key of Object.keys(info)) {
+        if (info[key] === undefined)
+            delete info[key];
+    }
+    return info;
+}
+/** Filter by a URL or hostname, by `{ query }`, or return everything. */
+function filterPlugins(plugins, filter) {
+    if (filter === undefined || filter === null)
+        return plugins;
+    const options = typeof filter === "string" ? { url: filter } : filter;
+    if (typeof options !== "object") {
+        throw new TypeError("plugins() takes a URL or hostname string, or { query?, url? }");
+    }
+    let result = plugins;
+    if (options.url) {
+        const url = webUrl(options.url) ||
+            webUrl(`https://${options.url.replace(/^\/+/, "")}`);
+        if (!url)
+            throw new TypeError(`plugins() could not read a hostname from ${options.url}`);
+        result = result.filter((plugin) => plugin.manifest && siteMatches(url, plugin.manifest.domains));
+    }
+    if (options.query) {
+        const needle = options.query.toLowerCase();
+        result = result.filter((plugin) => JSON.stringify([
+            plugin.id,
+            plugin.manifest?.name,
+            plugin.manifest?.description,
+            plugin.manifest?.domains,
+            Object.entries(plugin.manifest?.commands || {}).map(([name, command]) => [name, command.description]),
+        ])
+            .toLowerCase()
+            .includes(needle));
+    }
+    return result;
+}
+
+/**
+ * Official plugins are downloaded and updated only here, in a background
+ * `ego-browser nodejs` round (see background.ts), never inside an Agent's
+ * round: a round uses what is installed and runs without plugins otherwise.
+ */
+const INDEX_TIMEOUT_MS = 30_000;
+const BUNDLE_TIMEOUT_MS = 60_000;
+function readMaintenanceState() {
+    return readJsonFile(pluginPaths().maintenance) || {};
+}
+function writeMaintenanceState(state) {
+    try {
+        writeJsonFile(pluginPaths().maintenance, state);
+    }
+    catch {
+        // A read-only home only loses the spawn throttle.
+    }
+}
+/**
+ * Fetch the official index, then install every official plugin that is
+ * missing and bring installed ones up to date: the newest published version,
+ * and a fresh copy of modified files. Installed official plugins the index no
+ * longer lists are uninstalled. Plugins the user removed, local overrides and
+ * third-party plugins are left alone.
+ */
+async function maintainPlugins() {
+    const startedAt = Date.now();
+    writeMaintenanceState({ ...readMaintenanceState(), startedAt });
+    const results = [];
+    let error;
+    try {
+        const refreshed = await refreshOfficialIndex(INDEX_TIMEOUT_MS);
+        if (!refreshed.ok)
+            error = refreshed.error;
+        const catalog = loadOfficialCatalog();
+        const local = new Set(scanLocalPlugins().plugins.map((plugin) => plugin.manifest.id));
+        for (const id of catalog.plugins.keys()) {
+            if (local.has(id))
+                continue;
+            // Read per plugin: a round may pin, roll back or remove meanwhile.
+            const lock = readLock();
+            const entry = lock.plugins[id];
+            if (!entry && lock.removed?.includes(id))
+                continue;
+            if (entry && entry.source !== "official")
+                continue;
+            const step = nextOfficialStep(catalog, id, entry);
+            if (!step)
+                continue;
+            try {
+                // Applied only if the lock still names what was examined.
+                const applied = installBundleIf(await downloadOfficialBundle(step.version, BUNDLE_TIMEOUT_MS), { source: "official" }, entry ?? null);
+                if (applied) {
+                    results.push({
+                        id,
+                        from: entry?.version,
+                        to: step.version.version,
+                        status: step.status,
+                    });
+                }
+            }
+            catch (installError) {
+                results.push({
+                    id,
+                    from: entry?.version,
+                    status: "failed",
+                    error: installError?.message || String(installError),
+                });
+            }
+        }
+        for (const [id, entry] of Object.entries(readLock().plugins)) {
+            if (!isDelisted(catalog, id, entry))
+                continue;
+            try {
+                if (uninstallDelisted(id, entry)) {
+                    results.push({ id, from: entry.version, status: "removed" });
+                }
+            }
+            catch (removeError) {
+                results.push({
+                    id,
+                    from: entry.version,
+                    status: "failed",
+                    error: removeError?.message || String(removeError),
+                });
+            }
+        }
+    }
+    catch (unexpected) {
+        error = unexpected?.message || String(unexpected);
+    }
+    finally {
+        writeMaintenanceState({
+            startedAt,
+            finishedAt: Date.now(),
+            results,
+            error,
+        });
+    }
+    return results;
+}
+/**
+ * What to install for one official plugin, if anything: always the newest
+ * version this SDK can run. Version numbers do not hold updates back: the
+ * Agent reads a plugin's current args and result shape from its hint or
+ * plugins(), and INVALID_ARGS lists them when a call no longer matches.
+ */
+function nextOfficialStep(catalog, id, entry) {
+    const newest = pickOfficialVersion(catalog, id);
+    if (!entry)
+        return newest && { version: newest, status: "installed" };
+    if (!installedBundleIntact(id, entry)) {
+        // Damaged files are repaired, from the same version if nothing newer is
+        // published.
+        const repair = newest && compareVersions(newest.version, entry.version) > 0
+            ? newest
+            : pickOfficialVersion(catalog, id, { exact: entry.version }) || newest;
+        return repair && { version: repair, status: "repaired" };
+    }
+    if (newest && compareVersions(newest.version, entry.version) > 0) {
+        return { version: newest, status: "updated" };
+    }
+    return undefined;
+}
+
+/** getFeatures() answers from the Node process without a browser round trip. */
+const FEATURES_PROBE_MS = 500;
+// The switch only changes when the browser restarts, which also restarts the
+// Node process; ask each runtime once.
+const answers = new WeakMap();
+function sitePluginsEnabled(ego = globalThis.ego) {
+    if (!ego || typeof ego !== "object")
+        return Promise.resolve(false);
+    let answer = answers.get(ego);
+    if (!answer) {
+        answer = readSwitch(ego);
+        answers.set(ego, answer);
+    }
+    return answer;
+}
+async function readSwitch(ego) {
+    if (typeof ego.getFeatures !== "function")
+        return false;
+    // A referenced timer: the round must not end while the answer is pending.
+    let timer;
+    try {
+        const features = (await Promise.race([
+            ego.getFeatures(),
+            new Promise((resolve) => {
+                timer = setTimeout(resolve, FEATURES_PROBE_MS);
+            }),
+        ]));
+        return features?.sitePlugins === true;
+    }
+    catch {
+        return false;
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
+/** Throw the error the Agent sees when it calls a plugin helper while off. */
+async function requireSitePlugins() {
+    if (await sitePluginsEnabled())
+        return;
+    throw new PluginError("PLUGINS_DISABLED", "site plugins are not enabled in this browser");
+}
+
+const MAX_PAGES = 5;
+const MAX_COMMANDS = 3;
+const SEEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SEEN_MAX_ENTRIES = 1000;
+const touched = new Map();
+const usedThisRound = new Set();
+let finalizerRegistered = false;
+function hintsEnabled() {
+    const value = process.env.EGO_BROWSER_PLUGIN_HINTS;
+    return !(value && ["0", "off", "false"].includes(value.toLowerCase()));
+}
+function notePageTouched(page, task) {
+    if (!hintsEnabled())
+        return;
+    const candidate = page;
+    if (!candidate || typeof candidate.label !== "string")
+        return;
+    const key = `${candidate.spaceId}:${candidate.label}`;
+    if (!touched.has(key) && touched.size >= MAX_PAGES)
+        return;
+    touched.set(key, { page: candidate, task: task });
+    if (!finalizerRegistered) {
+        finalizerRegistered = true;
+        registerRoundFinalizer(async () => (await sitePluginsEnabled()) ? buildRoundHints() : undefined);
+    }
+}
+/** A plugin the Agent already called needs no hint in that space. */
+function notePluginUsed(spaceId, taskName, pluginId) {
+    usedThisRound.add(seenKey(spaceId, taskName, pluginId));
+}
+async function buildRoundHints(resolveUrl = targetUrl) {
+    if (!hintsEnabled() || touched.size === 0)
+        return undefined;
+    const seenPath = pluginPaths().hints;
+    const seenBefore = pruneSeen(readJsonFile(seenPath) || {});
+    // Only plugins that run now: official ones not downloaded yet are hinted
+    // once background maintenance has installed them, and a plugin built for
+    // another plugin API never runs here.
+    const hintable = knownPlugins().filter((plugin) => plugin.manifest && plugin.installed && isApiCompatible(plugin.manifest));
+    // A space that already saw (or used) every plugin needs no URL lookup.
+    const pages = [...touched.values()].filter(({ page, task }) => hintable.some((plugin) => {
+        const key = seenKey(page.spaceId, task.name, plugin.id);
+        return !usedThisRound.has(key) && seenBefore[key] === undefined;
+    }));
+    const located = [];
+    for (const { page, task } of pages) {
+        const url = webUrl(await resolveUrl(page, task).catch(() => undefined));
+        if (url)
+            located.push({ page, task, url });
+    }
+    if (located.length === 0)
+        return undefined;
+    const plugins = hintable;
+    const shown = {};
+    const now = Date.now();
+    const blocks = [];
+    for (const { page, task, url } of located) {
+        const host = url.hostname;
+        const matches = plugins.filter((plugin) => siteMatches(url, plugin.manifest.domains));
+        const fresh = matches.filter((plugin) => {
+            const key = seenKey(page.spaceId, task.name, plugin.id);
+            return (!usedThisRound.has(key) &&
+                seenBefore[key] === undefined &&
+                shown[key] === undefined);
+        });
+        if (fresh.length === 0)
+            continue;
+        for (const plugin of fresh)
+            shown[seenKey(page.spaceId, task.name, plugin.id)] = now;
+        blocks.push(formatHint(page.label, host, fresh.map((p) => p.manifest), siteFilter(url, fresh.map((p) => p.manifest))));
+    }
+    if (blocks.length === 0)
+        return undefined;
+    return {
+        text: blocks.join(""),
+        // Recorded only once the output accepted the hint: a hint computed after
+        // the round's deadline is dropped and must be offered again next time.
+        commit() {
+            try {
+                // Another round may have recorded hints since this one read the
+                // file; merge into the current file instead of overwriting it.
+                // Never wait for the lock: this runs outside the round's deadline.
+                withStoreLock(() => {
+                    const current = pruneSeen(readJsonFile(seenPath) || {});
+                    writeJsonFile(seenPath, { ...current, ...shown });
+                }, { waitMs: 0 });
+            }
+            catch {
+                // Without a writable home, or while another process holds the
+                // store lock, the hint may repeat; it still helps.
+            }
+        },
+    };
+}
+/**
+ * The plugins() filter that finds the hinted plugins again: the host, plus
+ * the path prefix when a plugin is scoped to one (google.com/maps).
+ */
+function siteFilter(url, manifests) {
+    for (const manifest of manifests) {
+        for (const domain of manifest.domains) {
+            const slash = domain.indexOf("/");
+            if (slash > 0 && siteMatches(url, [domain]))
+                return `${url.hostname}${domain.slice(slash)}`;
+        }
+    }
+    return url.hostname;
+}
+function formatHint(label, host, manifests, site = host) {
+    const lines = [];
+    let shown = 0;
+    let total = 0;
+    for (const manifest of manifests) {
+        for (const [name, command] of Object.entries(manifest.commands)) {
+            total += 1;
+            if (shown >= MAX_COMMANDS)
+                continue;
+            shown += 1;
+            const optional = schemaOptionalArgs(command.args);
+            lines.push(`  ${schemaCallExample(`${manifest.id}/${name}`, command.args)} → ${schemaResultShape(command.returns)}  ${command.description}${optional ? ` Optional: ${optional}.` : ""}`);
+        }
+    }
+    const more = total > shown ? ` (${total - shown} more)` : "";
+    const ids = manifests.map((manifest) => manifest.id).join(", ");
+    return (`[ego-browser:plugins] Page ${label} is on ${host}. Site plugin ${ids} returns structured data without hand-written scraping; prefer it when it fits the task:\n` +
+        `${lines.join("\n")}\n` +
+        `  plugins(${JSON.stringify(site)}) shows every command and argument${more}. On a plugin error, follow its "Next:" line.\n`);
+}
+async function targetUrl(page, task) {
+    if (!page.targetId)
+        return undefined;
+    // The round-status refresh just read the tab inventory; reuse its URL.
+    const known = roundStatusPageUrl(page.spaceId, page.targetId);
+    if (known)
+        return known;
+    // A browser-level call: unlike Runtime.evaluate it answers even when the
+    // page is busy or shows a JavaScript dialog.
+    const result = await task.cdp("Target.getTargetInfo", { targetId: page.targetId }, { timeout: 1_000 });
+    return result?.targetInfo?.url;
+}
+function seenKey(spaceId, taskName, pluginId) {
+    // Space ids restart with the browser: key by browser instance as well, so
+    // a reused id or task name in another run still gets its hint.
+    return `${runtimeInstanceId()}:${spaceId}:${taskName ?? ""}:${pluginId}`;
+}
+function pruneSeen(seen) {
+    const now = Date.now();
+    const entries = Object.entries(seen)
+        .filter(([, time]) => typeof time === "number" && now - time < SEEN_TTL_MS)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, SEEN_MAX_ENTRIES);
+    return Object.fromEntries(entries);
+}
+
+/**
+ * Starts plugin maintenance (maintenance.ts) in the background, so no Agent
+ * round waits for a download.
+ *
+ * ego lite runs every `ego-browser nodejs` script in one long-lived Node
+ * process, but discards a script's context, timers included, when the script
+ * ends, and its Node helper cannot be started on its own. So at the end of a
+ * round that finds maintenance due, the SDK starts the ego lite CLI detached
+ * with a script that calls the runPluginMaintenance() helper; ego lite runs
+ * that script as a round of its own, with its bundled SDK, next to the
+ * Agent's rounds and without delaying them.
+ */
+/** A run that started this long ago and did not finish is presumed dead. */
+const RUN_EXPIRES_MS = 10 * 60 * 1000;
+/** Earliest restart after a run started, also when a round asks for one. */
+const MIN_INTERVAL_MS = 60 * 1000;
+const VERSION_PROBE_MS = 500;
+const SERVER_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+let requested = false;
+let runtime;
+let launching = Promise.resolve();
+let launchOverrides = {};
+/**
+ * Check for due maintenance at the end of every round, and let
+ * requestPluginMaintenance() start it at once. Call after the round's output
+ * sink was reset, from both startup paths.
+ */
+function installBackgroundMaintenance(ego) {
+    runtime = ego;
+    if (!ego)
+        return;
+    registerRoundFinalizer(async () => {
+        await scheduleBackgroundMaintenance(ego);
+        return undefined;
+    });
+}
+/**
+ * Start maintenance now even if the index is fresh, for example after a
+ * plugin reported SITE_CHANGED or a missing plugin. It starts at once rather
+ * than at the round's end: a round whose script throws skips its finalizers.
+ * Await maintenanceLaunched() before throwing, so the round does not end
+ * while the launch is still being prepared.
+ */
+function requestPluginMaintenance() {
+    requested = true;
+    if (runtime)
+        launching = scheduleBackgroundMaintenance(runtime);
+}
+/**
+ * Settles once a requested launch has started or been skipped. Bounded by
+ * the host lookup (VERSION_PROBE_MS, the `ps` timeout); never rejects.
+ */
+function maintenanceLaunched() {
+    return launching;
+}
+function backgroundMaintenanceEnabled() {
+    const value = process.env.EGO_BROWSER_PLUGIN_AUTO_UPDATE;
+    if (value && ["0", "off", "false"].includes(value.toLowerCase())) {
+        return false;
+    }
+    return officialIndexUrl() !== undefined;
+}
+/**
+ * Start background maintenance when it is due and none ran in the last
+ * minute, and only while the browser's site plugins switch is on
+ * (feature.ts). Returns whether it started one. Never throws.
+ */
+async function scheduleBackgroundMaintenance(ego, { now = Date.now(), findLaunch = launchOverrides.findLaunch ?? hostLaunch, start = launchOverrides.start ?? startDetached, } = {}) {
+    try {
+        if (!backgroundMaintenanceEnabled())
+            return false;
+        if (!(await sitePluginsEnabled(ego)))
+            return false;
+        if (!requested && !officialIndexIsStale(now) && !retryDue(now)) {
+            return false;
+        }
+        if (!mayStart(now))
+            return false;
+        const launch = await findLaunch(ego);
+        if (!launch)
+            return false;
+        // Claim the run under the store lock: rounds ending together start one.
+        // Never wait for it: waiting blocks the event loop, and so the round's
+        // output. A busy store (another process installing) defers maintenance
+        // to a later round.
+        const claimed = withStoreLock(() => {
+            if (!mayStart(now))
+                return false;
+            writeMaintenanceState({ ...readMaintenanceState(), startedAt: now });
+            return true;
+        }, { waitMs: 0 });
+        if (!claimed)
+            return false;
+        start(launch);
+        requested = false;
+        return true;
+    }
+    catch {
+        // Maintenance is an optimisation; a round must never fail because of it.
+        return false;
+    }
+}
+/**
+ * A run whose index fetch or a download failed is retried after the same
+ * cooldown as a failed index fetch, not only when the index expires. So is
+ * a run that never finished (the browser quit, or the CLI did not start)
+ * once it is presumed dead: it may have refreshed the index first.
+ */
+function retryDue(now) {
+    const { startedAt = 0, finishedAt, results, error } = readMaintenanceState();
+    if (startedAt > (finishedAt ?? 0) && now - startedAt >= RUN_EXPIRES_MS) {
+        return true;
+    }
+    const failed = error !== undefined ||
+        (results || []).some((result) => result.status === "failed");
+    return (failed && finishedAt !== undefined && now - finishedAt >= INDEX_RETRY_MS);
+}
+function mayStart(now) {
+    const { startedAt = 0, finishedAt = 0 } = readMaintenanceState();
+    const running = startedAt > finishedAt && now - startedAt < RUN_EXPIRES_MS;
+    return !running && now - startedAt >= MIN_INTERVAL_MS;
+}
+/**
+ * The CLI of the running ego lite and the option that connects it to this
+ * browser instance. Undefined when this is not ego lite's Node runtime or
+ * the CLI could not reach a running instance: without a reachable instance
+ * the CLI would start the browser itself.
+ */
+async function hostLaunch(ego) {
+    const exe = process.execPath;
+    if (process.platform === "win32") {
+        // Installed: Application\ego.exe runs Node, and the CLI of the running
+        // version is Application\<version>\ego-browser.exe. The active_version_dir
+        // junction on PATH can name an older version, whose CLI cannot connect:
+        // the service name includes the version. Development builds place the
+        // CLI beside ego.exe.
+        const version = await browserVersion(ego);
+        if (!version)
+            return undefined;
+        const cli = [
+            join(dirname(exe), version, "ego-browser.exe"),
+            join(dirname(exe), "ego-browser.exe"),
+        ].find((path) => existsSync(path));
+        if (!cli)
+            return undefined;
+        const server = windowsServer(version, exe);
+        return server && { cli, globalArgs: server };
+    }
+    // macOS: the CLI and "ego Helper (Node).app" are both in the framework's
+    // Helpers directory; exe is Helpers/<helper>.app/Contents/MacOS/<helper>.
+    // Linux: the CLI sits beside the browser executable.
+    // Linux port: the runtime is a plain Node process started by the
+    // ego-browser launcher script, so exe is the Node binary and there is no
+    // CLI beside it. The launcher installs itself at ~/.local/bin/ego-browser
+    // on first run; EGO_BROWSER_CLI_PATH overrides the lookup.
+    const cli = process.platform === "darwin"
+        ? join(dirname(dirname(dirname(dirname(exe)))), "ego-browser")
+        : [
+            process.env.EGO_BROWSER_CLI_PATH,
+            join(dirname(exe), "ego-browser"),
+            join(homedir(), ".local", "bin", "ego-browser"),
+        ].find((path) => path !== undefined && existsSync(path));
+    if (!cli)
+        return undefined;
+    // The Node runtime's parent is the browser, started with
+    // --ego-server-name=<name> when it is a named instance.
+    const parent = execFileSync("ps", ["-o", "args=", "-p", String(process.ppid)], { encoding: "utf8", timeout: 2_000 });
+    const name = /(?:^|\s)--ego-server-name[= ](\S+)/.exec(parent)?.[1];
+    if (name !== undefined && !SERVER_NAME.test(name))
+        return undefined;
+    return { cli, globalArgs: name ? [`--ego-server-name=${name}`] : [] };
+}
+function windowsServer(version, exe) {
+    const product = /ego lite/i.test(exe) ? "egolite" : "ego";
+    return windowsServerArgs(readdirSync("\\\\.\\pipe\\"), product, version);
+}
+/**
+ * Windows: the CLI services are named pipes mojo.<company>.<product>.<version>
+ * with a ".<name>" suffix for a named instance. The maintenance script runs
+ * in the Node runtime of the instance it connects to, with that instance's
+ * plugin settings (EGO_BROWSER_PLUGIN_HOME, EGO_BROWSER_PLUGIN_INDEX), so it
+ * must be this instance. Unlike macOS, Windows does not tell this runtime
+ * its instance name, so connect only when one instance is running: with
+ * several, maintenance waits for a call that can run it in this process.
+ */
+function windowsServerArgs(pipes, product, version) {
+    const pattern = new RegExp(`^mojo\\.[^.]+\\.${product}\\.${version.replace(/\./g, "\\.")}(?:\\.(.+))?$`);
+    const instances = pipes
+        .map((pipe) => pattern.exec(pipe))
+        .filter((match) => match !== null)
+        .map((match) => match[1]);
+    if (instances.length !== 1)
+        return undefined;
+    const [name] = instances;
+    if (name === undefined)
+        return [];
+    return SERVER_NAME.test(name) ? [`--ego-server-name=${name}`] : undefined;
+}
+async function browserVersion(ego) {
+    if (typeof ego?.getBrowserVersion !== "function")
+        return undefined;
+    const info = (await Promise.race([
+        ego.getBrowserVersion(),
+        setTimeout$1(VERSION_PROBE_MS, undefined, { ref: false }),
+    ]));
+    const version = info?.currentVersion;
+    return typeof version === "string" && /^\d+(?:\.\d+){3}$/.test(version)
+        ? version
+        : undefined;
+}
+function startDetached({ cli, globalArgs }) {
+    const paths = pluginPaths();
+    mkdirSync(paths.home, { recursive: true });
+    const job = join(paths.home, "maintenance-job.js");
+    writeFileSync(job, "await runPluginMaintenance();\n");
+    const input = openSync(job, "r");
+    const output = openSync(join(paths.home, "maintenance.log"), "w");
+    try {
+        const child = spawn(cli, [...globalArgs, "nodejs"], {
+            detached: true,
+            windowsHide: true,
+            stdio: [input, output, output],
+        });
+        child.on("error", () => { });
+        child.unref();
+    }
+    finally {
+        closeSync(input);
+        closeSync(output);
+    }
+}
+
+const DEFAULT_PLUGIN_TIMEOUT_MS = 120_000;
+let helperContextFactory = () => ({});
+/** helpers.ts provides the helper set plugins receive, avoiding an import cycle. */
+function setPluginHelperContext(factory) {
+    helperContextFactory = factory;
+}
+/**
+ * `page.runPlugin(ref, args, options)`. Runs an installed or local plugin
+ * with the same helpers an Agent script has, validating its args and result.
+ * Nothing is downloaded here: missing, outdated or damaged official plugins
+ * are handled by background maintenance, which this call asks for.
+ */
+async function runPluginCommand(page, task, ref, args = {}, options = {}) {
+    const { id, command } = parseCommandRef(ref);
+    const timeoutMs = readTimeout(options);
+    const deadline = Date.now() + timeoutMs;
+    try {
+        const plugin = resolveForRun(id);
+        notePluginUsed(page.spaceId, task.name, id);
+        try {
+            return await executeCommand(plugin, command, args, page, task, timeoutMs, deadline);
+        }
+        catch (error) {
+            if (error instanceof PluginError &&
+                error.code === "SITE_CHANGED" &&
+                plugin.source === "official") {
+                // A fixed version may be published already; fetch it in the
+                // background for a later round.
+                requestPluginMaintenance();
+            }
+            throw error;
+        }
+    }
+    catch (error) {
+        // The Agent's script may not catch this error, and a round that throws
+        // can end (and lose its context) before a requested launch starts.
+        await maintenanceLaunched();
+        throw error;
+    }
+}
+function readTimeout(options) {
+    if (options === undefined)
+        return DEFAULT_PLUGIN_TIMEOUT_MS;
+    validatePublicApiOptions("Page.runPlugin", options);
+    return options.timeout ?? DEFAULT_PLUGIN_TIMEOUT_MS;
+}
+// ---------------------------------------------------------------------------
+// Resolution
+function resolveForRun(id) {
+    const plugin = resolveSource(id);
+    // Official versions are filtered by API when installed; local and
+    // third-party plugins are only checked here.
+    const incompatible = apiIncompatibility(plugin.manifest);
+    if (incompatible) {
+        throw new PluginError("PLUGIN_BROKEN", incompatible, {
+            plugin: id,
+            nextStep: "Update Ego Lite, or use a version of the plugin written for this API.",
+        });
+    }
+    return plugin;
+}
+const DELISTED_NEXT_STEP = "Fall back to page.snapshot() and hand-written page code for this task.";
+function delistedError(id) {
+    // Maintenance uninstalls it; the round's end may not run if this throws.
+    requestPluginMaintenance();
+    return new PluginError("PLUGIN_NOT_FOUND", `official plugin ${id} was removed from the official plugin index`, { plugin: id, nextStep: DELISTED_NEXT_STEP });
+}
+const BACKGROUND_NEXT_STEP = "Ego downloads official plugins in the background; fall back to page.snapshot() and hand-written page code for this task, and use the plugin in a later round.";
+function resolveSource(id) {
+    const local = scanLocalPlugins().plugins.find((plugin) => plugin.manifest.id === id);
+    const catalog = loadOfficialCatalog();
+    if (local)
+        return local;
+    if (isDelisted(catalog, id, readLock().plugins[id])) {
+        throw delistedError(id);
+    }
+    let installed;
+    try {
+        installed = resolveInstalled(id);
+    }
+    catch (error) {
+        const detail = error?.message || String(error);
+        if (readLock().plugins[id]?.source === "official") {
+            requestPluginMaintenance();
+            throw new PluginError("PLUGIN_BROKEN", `the installed files of ${id} are damaged and will be reinstalled: ${detail}`, { plugin: id, nextStep: BACKGROUND_NEXT_STEP, cause: error });
+        }
+        throw new PluginError("PLUGIN_BROKEN", `the installed files of ${id} are damaged: ${detail}`, {
+            plugin: id,
+            nextStep: `Reinstall it: removePlugin(${JSON.stringify(id)}), then installPlugin(source, { allowThirdParty: true }) if the user still wants it.`,
+            cause: error,
+        });
+    }
+    if (installed?.source === "third-party") {
+        if (catalog.plugins.has(id)) {
+            throw new PluginError("PLUGIN_BROKEN", `third-party plugin ${id} uses the id of an official plugin; remove it with removePlugin(${JSON.stringify(id)}) and use the official one`, { plugin: id });
+        }
+        assertIntact(installed);
+        return installed;
+    }
+    if (installed)
+        return checkOfficial(installed);
+    const known = catalog.plugins.has(id);
+    const unavailable = officialIndexUnavailable();
+    if (known || unavailable) {
+        requestPluginMaintenance();
+        throw new PluginError("PLUGIN_NOT_FOUND", known
+            ? `official plugin ${id} is not downloaded yet`
+            : `no plugin ${JSON.stringify(id)} is installed, and ${unavailable}`, { plugin: id, nextStep: BACKGROUND_NEXT_STEP });
+    }
+    throw new PluginError("PLUGIN_NOT_FOUND", `no plugin with id ${JSON.stringify(id)} is installed or published`, { plugin: id });
+}
+/**
+ * An installed official plugin runs as long as it is intact; updates and
+ * repairs happen in the background.
+ */
+function checkOfficial(installed) {
+    const id = installed.manifest.id;
+    const version = installed.manifest.version;
+    if (!isIntact(installed)) {
+        requestPluginMaintenance();
+        throw new PluginError("PLUGIN_BROKEN", `installed files of ${id}@${version} changed after installation and will be reinstalled (${installed.dir}). To edit a plugin, copy it into the local plugins directory instead`, { plugin: id, nextStep: BACKGROUND_NEXT_STEP });
+    }
+    return installed;
+}
+function isIntact(plugin) {
+    if (!plugin.integrity)
+        return true;
+    return installedBundleIntact(plugin.manifest.id, {
+        version: plugin.manifest.version,
+        integrity: plugin.integrity,
+    });
+}
+function assertIntact(plugin) {
+    if (isIntact(plugin))
+        return;
+    throw new PluginError("PLUGIN_BROKEN", `installed files of ${plugin.manifest.id}@${plugin.manifest.version} changed after installation (${plugin.dir}). To edit a plugin, copy it into the local plugins directory instead`, {
+        plugin: plugin.manifest.id,
+        nextStep: `Reinstall it with installPlugin(...) or ${plugin.source === "official" ? `updatePlugin(${JSON.stringify(plugin.manifest.id)})` : "removePlugin()"}; meanwhile fall back to page.snapshot() and hand-written page code.`,
+    });
+}
+// ---------------------------------------------------------------------------
+// Execution
+async function executeCommand(plugin, commandName, rawArgs, page, task, timeoutMs, 
+/** Absolute; set before resolving, so all work before the command counts. */
+deadline) {
+    const { manifest } = plugin;
+    const ref = `${manifest.id}/${commandName}`;
+    // Own properties only: "constructor" is not a command.
+    const command = Object.hasOwn(manifest.commands, commandName)
+        ? manifest.commands[commandName]
+        : undefined;
+    if (!command) {
+        throw new PluginError("PLUGIN_NOT_FOUND", `${manifest.id} has no command ${JSON.stringify(commandName)}. Commands: ${commandList(manifest)}`, { plugin: ref, nextStep: "Call one of the listed commands." });
+    }
+    const argsInput = rawArgs === undefined ? {} : rawArgs;
+    const { value: args, issues } = validateJsonSchema(command.args || { type: "object" }, argsInput, { applyDefaults: true });
+    if (issues.length > 0) {
+        throw new PluginError("INVALID_ARGS", `${formatSchemaIssues(issues)}. Expected: ${schemaCallExample(ref, command.args)}; arguments: ${describeArgs(command.args)}`, { plugin: ref });
+    }
+    // Synchronous work (scanning, hashing, waiting for the store lock,
+    // validating large arguments) can use up the deadline; never start a
+    // command late.
+    if (Date.now() >= deadline) {
+        throw new PluginError("TIMEOUT", `did not finish within ${timeoutMs} ms`, {
+            plugin: ref,
+        });
+    }
+    if (plugin.source !== "local")
+        markInstalledDirUsed(plugin.dir);
+    const roundConsole = createRoundConsole();
+    const controller = new AbortController();
+    const finished = () => new PluginError("PLUGIN_BROKEN", "the command already returned; work it left running may not use the browser", { plugin: ref });
+    const cancelled = () => new PluginError("TIMEOUT", `stopped after ${timeoutMs} ms; the plugin may not use the Page any more`, { plugin: ref });
+    const guard = abortGuard(controller.signal, cancelled);
+    const context = {
+        ...guard.guardHelpers(helperContextFactory()),
+        page: guard.guardObject(page),
+        task: guard.guardObject(task),
+        /** Aborted when the command times out; long loops can stop early. */
+        signal: controller.signal,
+        console: roundConsole,
+        plugin: {
+            id: manifest.id,
+            version: manifest.version,
+            command: commandName,
+            source: plugin.source,
+            dir: plugin.dir,
+        },
+        PluginError,
+        fail(code, message, details) {
+            throw new PluginError(code, message, { plugin: ref, details });
+        },
+    };
+    let timer;
+    let result;
+    const liveness = {
+        signal: controller.signal,
+        cancelled: false,
+        handles: new Map(),
+        childCleanups: new Set(),
+    };
+    // A plugin may call another through page.runPlugin(); when the outer one
+    // is cancelled, the inner one must stop too.
+    const parent = pluginRuns.getStore();
+    if (parent?.signal.aborted)
+        throw cancelled();
+    let rejectOnParentAbort = () => { };
+    const parentAborted = new Promise((_, reject) => {
+        rejectOnParentAbort = reject;
+    });
+    parentAborted.catch(() => { });
+    // Registered synchronously when the parent aborts, so the parent awaits
+    // this run's input cleanup before it reports TIMEOUT.
+    let finishChildCleanup = () => { };
+    const onParentAbort = () => {
+        parent.childCleanups.add(new Promise((resolve) => {
+            finishChildCleanup = resolve;
+        }));
+        controller.abort(cancelled());
+        rejectOnParentAbort(cancelled());
+    };
+    parent?.signal.addEventListener("abort", onParentAbort, { once: true });
+    try {
+        result = await Promise.race([
+            parentAborted,
+            // Loading counts toward the timeout: a stalled top-level await in the
+            // entry or its imports must not hang the round.
+            // Track the timers and handles the plugin creates, so a timed-out
+            // plugin cannot keep the round's process alive.
+            // Native operations the plugin queues are cancelled with it.
+            trackPluginRun(liveness, () => runWithAbortSignal(controller.signal, () => loadEntry(plugin, commandName).then((run) => {
+                // Loading may finish after the timeout was reported; never start then.
+                // Synchronous loading (copying, hashing a local plugin) runs
+                // before the timer can fire; never start the command late.
+                if (controller.signal.aborted || Date.now() >= deadline) {
+                    throw cancelled();
+                }
+                return run(args, context);
+            }))),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new PluginError("TIMEOUT", `did not finish within ${timeoutMs} ms; the page may still be changing`, { plugin: ref })), Math.max(0, deadline - Date.now()));
+            }),
+        ]);
+        // Validated inside the protected block: a malformed result gets the same
+        // cancellation and held-input cleanup as a thrown error.
+        const checked = command.returns
+            ? validateJsonSchema(command.returns, result)
+            : undefined;
+        // A command that blocked the event loop past its deadline (synchronous
+        // work, or validating a huge result) settles before the timer could
+        // fire: still report TIMEOUT.
+        if (Date.now() >= deadline) {
+            throw new PluginError("TIMEOUT", `did not finish within ${timeoutMs} ms; the page may still be changing`, { plugin: ref });
+        }
+        if (command.returns && checked && checked.issues.length > 0) {
+            throw new PluginError("SITE_CHANGED", `the result no longer matches the declared ${schemaResultShape(command.returns)} shape (${formatSchemaIssues(checked.issues)})`, { plugin: ref, details: { issues: checked.issues } });
+        }
+        // A command that returned is over: work it left behind (timers, nested
+        // runs) must not act on the browser while the caller continues. Its
+        // input is released now, before its timers are unref'd below and the
+        // process may exit.
+        controller.abort(finished());
+        await releaseHeldInput(controller.signal);
+        await runAmbientCleanups(controller.signal);
+        await Promise.allSettled([...liveness.childCleanups]);
+    }
+    catch (error) {
+        // After a timeout the plugin's code may still be running; every further
+        // Page or TaskSpace call it makes now fails instead of acting.
+        controller.abort(cancelled());
+        // Release keys and buttons the plugin still holds before its timers stop
+        // holding the process open; otherwise the process may exit mid-press.
+        await releaseHeldInput(controller.signal);
+        // Waiters it armed (file chooser, download) are disposed before the
+        // caller's next wait and before the round may end.
+        await runAmbientCleanups(controller.signal);
+        // Nested runs cancelled with this one release their input too; settle
+        // only once they have (each cleanup is bounded).
+        await Promise.allSettled([...liveness.childCleanups]);
+        throw attributePluginError(error, ref);
+    }
+    finally {
+        finishChildCleanup();
+        clearTimeout(timer);
+        parent?.signal.removeEventListener("abort", onParentAbort);
+        // Whatever the outcome, timers the plugin left behind must not hold the
+        // round's process open.
+        releasePluginRun(liveness);
+        endPluginRun(liveness);
+    }
+    return result;
+}
+const INPUT_RELEASE_TIMEOUT_MS = 3_000;
+/**
+ * Release every key, button and touch still held by a cancelled plugin.
+ * Each release goes through the native gate for the task space and tab it
+ * was pressed in, so it reaches the right session even if another space is
+ * selected now. An entry is forgotten only once its release was sent. The
+ * SDK's keyboard and mouse controllers also forget their pressed state, so
+ * the next action carries no released modifier. Never rejects.
+ */
+function releaseHeldInput(signal) {
+    // A nested plugin's cleanup runs while its caller may be cancelled too.
+    return runWithoutAbortSignal(() => releaseHeldInputNow(signal));
+}
+async function releaseHeldInputNow(signal) {
+    markInputCleanedUp(signal);
+    resetAmbientInput(signal);
+    const entries = heldInputEntries(signal);
+    if (entries.length === 0)
+        return;
+    // When cleanup gives up, a release still queued in the gate must not run
+    // later, after the caller has moved on.
+    const deadline = new AbortController();
+    const release = async ([key, entry]) => {
+        const { method, params, sessionId, spaceId, targetId } = entry;
+        // Directly on the recorded session first: the plugin's own operation may
+        // still hold that Page's gate lease (e.g. a stuck evaluate), and a
+        // release queued behind it would wait past the round's end.
+        try {
+            await browserCdp(method, params, sessionId, 1_000);
+        }
+        catch (error) {
+            // Another space may be selected now; reselect it through the gate.
+            if (spaceId === undefined || !targetId)
+                throw error;
+            await withPage({ spaceId, targetId }, (scope) => {
+                if (deadline.signal.aborted)
+                    throw deadline.signal.reason;
+                return browserCdp(method, params, scope.sessionId, 2_000);
+            }, { sessionTimeoutMs: 2_000, signal: deadline.signal });
+        }
+        markInputReleased(signal, key);
+    };
+    let timer;
+    await Promise.race([
+        Promise.allSettled(entries.map(release)),
+        new Promise((resolve) => {
+            timer = setTimeout(resolve, INPUT_RELEASE_TIMEOUT_MS);
+        }),
+    ]);
+    clearTimeout(timer);
+    deadline.abort(new Error("input cleanup deadline passed"));
+}
+const pluginRuns = pluginRunContext;
+const handleOwners = new Map();
+let livenessHook;
+let activeRuns = 0;
+let releasedRuns = 0;
+function trackPluginRun(run, fn) {
+    activeRuns += 1;
+    if (!livenessHook) {
+        livenessHook = createHook({
+            init(asyncId, type, _trigger, resource) {
+                if (type === "PROMISE")
+                    return;
+                const current = pluginRuns.getStore();
+                if (!current)
+                    return;
+                const handle = resource;
+                if (current.cancelled) {
+                    unrefHandle(handle);
+                    return;
+                }
+                current.handles.set(asyncId, handle);
+                handleOwners.set(asyncId, current);
+            },
+            destroy(asyncId) {
+                handleOwners.get(asyncId)?.handles.delete(asyncId);
+                handleOwners.delete(asyncId);
+            },
+        });
+    }
+    livenessHook.enable();
+    return pluginRuns.run(run, fn);
+}
+function releasePluginRun(run) {
+    if (run.cancelled)
+        return;
+    run.cancelled = true;
+    releasedRuns += 1;
+    for (const [asyncId, handle] of run.handles) {
+        unrefHandle(handle);
+        handleOwners.delete(asyncId);
+    }
+    run.handles.clear();
+}
+function endPluginRun(run) {
+    activeRuns -= 1;
+    if (!run.cancelled) {
+        for (const asyncId of run.handles.keys())
+            handleOwners.delete(asyncId);
+        run.handles.clear();
+    }
+    // A released run may still create handles; keep watching for it.
+    if (activeRuns === 0 && releasedRuns === 0)
+        livenessHook?.disable();
+}
+function unrefHandle(handle) {
+    try {
+        if (typeof handle?.unref === "function")
+            handle.unref();
+    }
+    catch {
+        // A handle that cannot be unref'd is left as it is.
+    }
+}
+/** SDK objects whose methods act on the browser; their results are guarded too. */
+const GUARDED_CLASSES = new Set([
+    "Page",
+    "TaskSpace",
+    "UnmanagedPage",
+    "PageMouse",
+    "PageKeyboard",
+    "FileChooser",
+    "Download",
+]);
+/**
+ * The few methods of guarded classes that return a value rather than a
+ * promise. Every other method rejects once a plugin is cancelled, so a
+ * `.catch()` on the call still sees the error; that includes methods that
+ * return a promise without being declared async, such as
+ * Page.waitForEvent().
+ */
+const SYNC_METHODS = new Set([
+    "TaskSpace.page",
+    "TaskSpace.userPage",
+    "PageKeyboard.modifierMask",
+    "FileChooser.isMultiple",
+    "Download.page",
+    "Download.url",
+    "Download.suggestedFilename",
+]);
+/**
+ * Guards for a timed-out plugin. Once `signal` aborts, calling a guarded
+ * function, or a method of a guarded Page/TaskSpace or of SDK objects they
+ * return (task.page(), task.pages(), page.mouse, another taskSpace()),
+ * throws instead of reaching the browser. Methods run on the real object, so
+ * private fields keep working.
+ */
+function abortGuard(signal, error) {
+    // Results can hold SDK objects in arrays or records (task.pages(),
+    // task.tabs()); guard those too.
+    const wrap = (value, depth = 0) => {
+        if (!value || typeof value !== "object" || depth > 4)
+            return value;
+        if (GUARDED_CLASSES.has(value.constructor?.name)) {
+            return guardObject(value);
+        }
+        if (Array.isArray(value)) {
+            return value.map((item) => wrap(item, depth + 1));
+        }
+        if (Object.getPrototypeOf(value) === Object.prototype) {
+            return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+                key,
+                wrap(item, depth + 1),
+            ]));
+        }
+        return value;
+    };
+    const guardFunction = (fn, self, sync) => function guarded(...args) {
+        if (signal.aborted) {
+            // The abort reason says why (timed out, already returned).
+            const reason = signal.reason instanceof Error ? signal.reason : error();
+            if (sync)
+                throw reason;
+            return Promise.reject(reason);
+        }
+        const result = fn.apply(self ?? this, args);
+        if (!(result instanceof Promise))
+            return wrap(result);
+        const guarded = result.then(wrap);
+        // A plugin may never await a waiter that its cleanup rejects, such as
+        // a popup waiter armed before a click that timed out. Mark the new
+        // promise handled so that rejection cannot end the round; whoever
+        // awaits it still receives the error.
+        guarded.catch(() => { });
+        return guarded;
+    };
+    const guardObject = (target) => {
+        if (!target || typeof target !== "object")
+            return target;
+        return new Proxy(target, {
+            get(object, property) {
+                const value = Reflect.get(object, property, object);
+                return typeof value === "function"
+                    ? guardFunction(value, object, SYNC_METHODS.has(`${object.constructor?.name}.${String(property)}`))
+                    : wrap(value);
+            },
+        });
+    };
+    /** Guard every function of a helper set (taskSpace(), v1 helpers, ...). */
+    const guardHelpers = (helpers) => Object.fromEntries(Object.entries(helpers).map(([name, value]) => [
+        name,
+        typeof value === "function"
+            ? guardFunction(value, undefined, 
+            // Helpers are async except the few that only read state.
+            value.constructor?.name !== "AsyncFunction")
+            : value,
+    ]));
+    return { guardObject, guardHelpers };
+}
+async function loadEntry(plugin, commandName) {
+    const { manifest } = plugin;
+    const ref = `${manifest.id}/${commandName}`;
+    const entry = entryFile(manifest.commands[commandName].entry);
+    const path = join(plugin.dir, entry);
+    let href = pathToFileURL(path).href;
+    if (plugin.source === "local") {
+        // Local plugins are edited in place; load a copy keyed by content so an
+        // edit to any of their files takes effect.
+        try {
+            href = pathToFileURL(join(snapshotLocalPlugin(plugin.dir), entry)).href;
+        }
+        catch (error) {
+            throw new PluginError("PLUGIN_BROKEN", `could not read ${plugin.dir}: ${error?.message || String(error)}`, { plugin: ref, cause: error });
+        }
+    }
+    let module;
+    try {
+        module = await import(href);
+    }
+    catch (error) {
+        throw new PluginError("PLUGIN_BROKEN", `could not load ${path}: ${error?.message || String(error)}`, { plugin: ref, cause: error });
+    }
+    const run = module.default ?? module.run;
+    if (typeof run !== "function") {
+        throw new PluginError("PLUGIN_BROKEN", `${path} must export a default async function (args, context)`, { plugin: ref });
+    }
+    return run;
+}
+function commandList(manifest) {
+    return Object.entries(manifest.commands)
+        .map(([name, command]) => `${name} ${schemaCallShape(command.args)}`)
+        .join(", ");
+}
+function describeArgs(schema) {
+    const properties = schema?.properties || {};
+    const required = new Set(schema?.required || []);
+    const parts = Object.entries(properties).map(([name, property]) => {
+        const type = Array.isArray(property.type)
+            ? property.type.join("|")
+            : property.type;
+        const extras = [];
+        if (property.enum)
+            extras.push(property.enum.map((v) => JSON.stringify(v)).join("|"));
+        if (property.default !== undefined)
+            extras.push(`default ${JSON.stringify(property.default)}`);
+        if (property.minimum !== undefined || property.maximum !== undefined) {
+            extras.push(`${property.minimum ?? ""}..${property.maximum ?? ""}`);
+        }
+        return `${name}${required.has(name) ? "" : "?"}: ${type || "any"}${extras.length ? ` (${extras.join(", ")})` : ""}${property.description ? ` ${property.description}` : ""}`;
+    });
+    return parts.length ? parts.join("; ") : "none";
+}
+
+/**
+ * Agent-facing plugin management. These run inside the heredoc like every
+ * other helper; there are no CLI subcommands, so nothing depends on the
+ * launcher that embeds this SDK.
+ */
+const INDEX_REFRESH_MS = 10_000;
+const INSTALL_TIMEOUT_MS = 60_000;
+/** Wire the plugin runtime into the Page model and helper context. */
+function installPluginRuntime(helperContext) {
+    setPluginHelperContext(helperContext);
+    setPluginRunner(async (page, task, ref, args, options) => {
+        await requireSitePlugins();
+        return runPluginCommand(page, task, ref, args, options);
+    });
+    setPageTouchedListener(notePageTouched);
+}
+/**
+ * List site plugins: installed, local, and official ones still downloading
+ * in the background (installed: false). Pass a URL or hostname to see the
+ * plugins for that site, or { query } to search.
+ * @param {string|{query?:string,url?:string}} [filter] URL, hostname, or search options.
+ * @returns {Promise<Array<object>>} Plugins with their commands and call signatures.
+ */
+async function plugins$1(filter) {
+    return filterPlugins(knownPlugins(), filter).map(describePlugin);
+}
+/**
+ * Install a site plugin. An official id installs from the official index.
+ * Anything else (an absolute directory, a bundle URL, a .git URL, or
+ * github:owner/repo[/path][#ref]) is third-party: it runs with the same power
+ * as your own scripts, so install one only when the user explicitly asked
+ * and pass { allowThirdParty: true }. Third-party plugins never auto-update.
+ * @param {string} source Official plugin id or third-party source.
+ * @param {{allowThirdParty?:boolean}} [options]
+ * @returns {Promise<object>} The installed plugin.
+ */
+async function installPlugin$1(source, options = {}) {
+    if (typeof source !== "string" || !source) {
+        throw new TypeError("installPlugin(source, { allowThirdParty? }) needs a source string");
+    }
+    for (const key of Object.keys(options || {})) {
+        if (key !== "allowThirdParty") {
+            throw new TypeError(`installPlugin received unknown option: ${key}`);
+        }
+    }
+    const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
+    const catalog = loadOfficialCatalog();
+    if (catalog.plugins.has(source)) {
+        const version = pickOfficialVersion(catalog, source);
+        if (!version) {
+            throw new PluginError("PLUGIN_NOT_FOUND", `no version of ${source} runs on this ego-browser; update Ego Lite`, { plugin: source });
+        }
+        try {
+            installBundle(await downloadOfficialBundle(version, INSTALL_TIMEOUT_MS), {
+                source: "official",
+            });
+        }
+        catch (error) {
+            throw installFailure(source, error);
+        }
+        return infoFor(source);
+    }
+    if (/^[a-z0-9][a-z0-9.-]*$/.test(source)) {
+        // Without an index the SDK cannot tell whether the id is official.
+        if (!catalog.indexed) {
+            throw new PluginError("PLUGIN_INSTALL_FAILED", `the official plugin index is unavailable (${refresh.error ?? "not fetched"}), so ${source} cannot be installed now`, { plugin: source });
+        }
+        throw new PluginError("PLUGIN_NOT_FOUND", `${source} is not an official plugin id`, { plugin: source, nextStep: "Run plugins() to list official plugins." });
+    }
+    if (options.allowThirdParty !== true) {
+        throw new PluginError("PLUGIN_INSTALL_FAILED", `${source} is a third-party plugin. It is not reviewed by Ego and runs with the same access as your own scripts, including the user's signed-in sites`, {
+            plugin: source,
+            nextStep: "Install it only if the user explicitly asked for this plugin, by calling installPlugin(source, { allowThirdParty: true }).",
+        });
+    }
+    const origin = parseThirdPartyOrigin(source);
+    let bundle;
+    try {
+        bundle = await bundleFromOrigin(origin, INSTALL_TIMEOUT_MS);
+    }
+    catch (error) {
+        throw installFailure(source, error);
+    }
+    const id = bundle.manifest.id;
+    if (catalog.plugins.has(id)) {
+        throw new PluginError("PLUGIN_INSTALL_FAILED", `${source} declares id ${id}, which belongs to an official plugin`, {
+            plugin: id,
+            nextStep: `Use the official plugin: installPlugin(${JSON.stringify(id)}).`,
+        });
+    }
+    const incompatible = apiIncompatibility(bundle.manifest);
+    if (incompatible) {
+        throw new PluginError("PLUGIN_INSTALL_FAILED", incompatible, {
+            plugin: id,
+            nextStep: "Update Ego Lite, or install an older version of the plugin.",
+        });
+    }
+    if (scanLocalPlugins().plugins.some((plugin) => plugin.manifest.id === id)) {
+        throw new PluginError("PLUGIN_INSTALL_FAILED", `a local plugin already uses id ${id}; local plugins take precedence`, {
+            plugin: id,
+            nextStep: "Remove the local copy first if you want the installed version.",
+        });
+    }
+    const existing = readLock().plugins[id];
+    // Checked against the lockfile too: with the official index off or not
+    // fetched yet, the catalog check above cannot see an installed official.
+    if (existing?.source === "official") {
+        throw new PluginError("PLUGIN_INSTALL_FAILED", `third-party plugin ${id} uses the id of an installed official plugin`, {
+            plugin: id,
+            nextStep: `Use the official ${id} plugin, or give the third-party plugin another id.`,
+        });
+    }
+    if (existing &&
+        existing.source === "third-party" &&
+        existing.origin &&
+        existing.origin !== source) {
+        throw new PluginError("PLUGIN_INSTALL_FAILED", `plugin id ${id} is already installed from ${existing.origin}`, {
+            plugin: id,
+            nextStep: `Run removePlugin(${JSON.stringify(id)}) first if the user wants to replace it.`,
+        });
+    }
+    installBundle(bundle, { source: "third-party", origin: source });
+    return infoFor(id);
+}
+/**
+ * Update official plugins to their newest version, or re-fetch a third-party
+ * plugin from where it was installed. An official plugin the official index
+ * no longer lists is uninstalled (status "removed").
+ * @param {string} [id] Plugin id; omit to update every installed plugin.
+ * @returns {Promise<Array<{id:string,from?:string,to?:string,status:string}>>}
+ */
+/**
+ * Another round removed or changed the plugin while its bundle downloaded;
+ * installing now would undo that.
+ */
+const CHANGED_WHILE_DOWNLOADING = "skipped: removed or changed while downloading";
+async function updatePlugin$1(id) {
+    const refresh = await refreshOfficialIndex(INDEX_REFRESH_MS);
+    const catalog = loadOfficialCatalog();
+    const lock = readLock();
+    const ids = id ? [id] : Object.keys(lock.plugins);
+    if (id && !lock.plugins[id]) {
+        throw new PluginError("PLUGIN_NOT_FOUND", `${id} is not installed`, {
+            plugin: id,
+        });
+    }
+    const results = [];
+    for (const pluginId of ids) {
+        const entry = lock.plugins[pluginId];
+        try {
+            if (entry.source === "official" && !refresh.ok) {
+                // A cached index may be stale: do not report "up to date" from it.
+                results.push({
+                    id: pluginId,
+                    from: entry.version,
+                    status: `failed: the official index could not be refreshed: ${refresh.error}`,
+                });
+                continue;
+            }
+            if (entry.source === "official") {
+                // The same decisions background maintenance makes, applied now.
+                if (isDelisted(catalog, pluginId, entry)) {
+                    results.push({
+                        id: pluginId,
+                        from: entry.version,
+                        status: uninstallDelisted(pluginId, entry)
+                            ? "removed"
+                            : "skipped: changed meanwhile",
+                    });
+                    continue;
+                }
+                const step = nextOfficialStep(catalog, pluginId, entry);
+                if (!step) {
+                    results.push({
+                        id: pluginId,
+                        from: entry.version,
+                        status: "up to date",
+                    });
+                    continue;
+                }
+                const installed = installBundleIf(await downloadOfficialBundle(step.version, INSTALL_TIMEOUT_MS), { source: "official" }, entry);
+                results.push({
+                    id: pluginId,
+                    from: entry.version,
+                    to: installed ? step.version.version : undefined,
+                    status: installed ? step.status : CHANGED_WHILE_DOWNLOADING,
+                });
+            }
+            else {
+                if (!entry.origin) {
+                    results.push({
+                        id: pluginId,
+                        from: entry.version,
+                        status: "no origin recorded",
+                    });
+                    continue;
+                }
+                const bundle = await bundleFromOrigin(parseThirdPartyOrigin(entry.origin), INSTALL_TIMEOUT_MS);
+                if (bundle.manifest.id !== pluginId) {
+                    throw new Error(`${entry.origin} now declares id ${bundle.manifest.id}`);
+                }
+                // Keep the working installation when the new one cannot run here.
+                const incompatible = apiIncompatibility(bundle.manifest);
+                if (incompatible)
+                    throw new Error(incompatible);
+                const next = installBundleIf(bundle, { source: "third-party", origin: entry.origin }, entry);
+                results.push({
+                    id: pluginId,
+                    from: entry.version,
+                    to: next?.version,
+                    status: !next
+                        ? CHANGED_WHILE_DOWNLOADING
+                        : next.integrity === entry.integrity
+                            ? "up to date"
+                            : "updated",
+                });
+            }
+        }
+        catch (error) {
+            results.push({
+                id: pluginId,
+                from: entry.version,
+                status: `failed: ${error?.message || String(error)}`,
+            });
+        }
+    }
+    return results;
+}
+/**
+ * Remove an installed plugin. A removed official plugin is not downloaded
+ * again until installPlugin(id); local plugins are removed by deleting their
+ * directory.
+ * @param {string} id Plugin id.
+ * @returns {Promise<boolean>} Whether anything was removed.
+ */
+async function removePlugin$1(id) {
+    return removeInstalled(id);
+}
+/**
+ * Download and update official plugins now: install the ones the user did not
+ * remove, update installed ones to their newest version, reinstall modified
+ * files, and uninstall official plugins the index no longer lists. Ego runs this in a background round
+ * on its own; call it only when the user asks to refresh plugins.
+ * Returns one entry per plugin it changed or failed to change.
+ */
+async function runPluginMaintenance$1() {
+    return maintainPlugins();
+}
+function infoFor(id) {
+    const known = knownPlugins().find((plugin) => plugin.id === id);
+    if (known)
+        return describePlugin(known);
+    let installed;
+    try {
+        installed = resolveInstalled(id);
+    }
+    catch {
+        // Damaged files: describe it as not installed.
+    }
+    return describePlugin({
+        id,
+        source: installed?.source || "third-party",
+        installed: Boolean(installed),
+        manifest: installed?.manifest,
+        installedVersion: installed?.manifest.version,
+    });
+}
+/** Each helper first checks the browser's site plugins switch (feature.ts). */
+function gated(helper) {
+    return async (...args) => {
+        await requireSitePlugins();
+        return helper(...args);
+    };
+}
+const pluginHelpers = {
+    plugins: gated(plugins$1),
+    installPlugin: gated(installPlugin$1),
+    updatePlugin: gated(updatePlugin$1),
+    removePlugin: gated(removePlugin$1),
+    runPluginMaintenance: gated(runPluginMaintenance$1),
+};
+
+// The gated helpers, as in helperContext(): each checks the browser's site
+// plugins switch first (plugins/feature.ts).
+const { plugins, installPlugin, updatePlugin, removePlugin, runPluginMaintenance, } = pluginHelpers;
 /**
  * List Agent-owned and user-owned spaces exposed by ego lite.
  * Use the numeric id as the stable locator; display names may be duplicated.
@@ -23529,6 +27048,7 @@ function helperContext(extra = {}, { printHelp = (text) => bufferOutput(`${text}
         handOffTaskSpace,
         takeOverTaskSpace,
         waitForAgentControl,
+        ...pluginHelpers,
         ...extra,
     };
     return {
@@ -23564,6 +27084,8 @@ async function loadAgentHelpers() {
     }
     return out;
 }
+// Plugins receive the same helper set as an Agent script.
+installPluginRuntime(() => helperContext());
 const __testing = { setOverrides, decodeUnserializableJsValue };
 
 const PAGE_ONLY_GLOBALS = [
@@ -23669,6 +27191,9 @@ async function runMain(options = {}) {
 }
 async function execute(code, stdout) {
     resetSink();
+    const ego = globalThis.ego;
+    // Official plugins download in a background round, never in this one.
+    installBackgroundMaintenance(ego && typeof ego === "object" ? ego : undefined);
     const context = await executionContext();
     // Helpers remain globally visible for loaded agent modules, but console is a
     // lexical round parameter so the CLI never replaces Node's process console.
@@ -23693,7 +27218,7 @@ async function execute(code, stdout) {
         // The thrown Error surfaces the hard-stop message on its own, so flush as a thrown
         // completion (drop the buffer, stay silent) and let it propagate. A script that
         // failed for another reason still reports where its task spaces were left.
-        await finalizeRoundStatus();
+        await finalizeRoundStatus({ thrown: true });
         flushSink(stdout, true);
         throw addPageContextHint(error);
     }
@@ -23787,6 +27312,7 @@ async function emitUpdateNotice(runtime, emit) {
     }
 }
 
+// Run by the background round that plugins/background.ts starts.
 /** Release native callbacks before the host discards an embedded Node context. */
 async function disposeEgoSdk(target = globalThis) {
     disposeDownloadArtifacts();
@@ -23853,6 +27379,8 @@ function installEgoSdk(target = globalThis, options = {}) {
         // calls execute(), so reset the per-run sink and flush it on process teardown.
         resetSink();
         installLifecycleFlush(process.stdout);
+        // Official plugins download in a background round, never in this one.
+        installBackgroundMaintenance(target.ego && typeof target.ego === "object" ? target.ego : undefined);
     }
     if (target.ego && typeof target.ego === "object") {
         void emitUpdateNotice(target.ego, (line) => {
@@ -23999,4 +27527,4 @@ function exposeEgoMethods(target, ego) {
     }
 }
 
-export { INTERNAL_URL_PREFIXES, NAME, __testing, browserFetch, captureScreenshot, cdp, claimTaskSpace, click, closeTab, completeTaskSpace, createTaskSpace, currentTab, dispatchKey$1 as dispatchKey, disposeEgoSdk, doubleClick, dragMouse, drainEvents, elementCenter, ensureRealTab, fillInput, gotoAndWait, gotoUrl, handOffTaskSpace, helperContext, hover, iframeTarget, installEgoSdk, js, listTabs, listTaskSpaces, loadAgentHelpers, newTaskSpace, openOrReuseTab, pageInfo, pressKey, profiles, runMain, scroll, scrollBy, scrollToBottomUntil, serverFetch, snapshot, snapshotRaw, snapshotText, switchTab, switchTaskSpace, takeOverTaskSpace, taskSpace, typeText, uploadFile, useOrCreateTaskSpace, useTaskSpace, wait, waitForAgentControl, waitForElement, waitForLoad, waitForNetworkIdle$1 as waitForNetworkIdle };
+export { INTERNAL_URL_PREFIXES, NAME, __testing, browserFetch, captureScreenshot, cdp, claimTaskSpace, click, closeTab, completeTaskSpace, createTaskSpace, currentTab, dispatchKey$1 as dispatchKey, disposeEgoSdk, doubleClick, dragMouse, drainEvents, elementCenter, ensureRealTab, fillInput, gotoAndWait, gotoUrl, handOffTaskSpace, helperContext, hover, iframeTarget, installEgoSdk, installPlugin, js, listTabs, listTaskSpaces, loadAgentHelpers, newTaskSpace, openOrReuseTab, pageInfo, plugins, pressKey, profiles, removePlugin, runMain, runPluginMaintenance, scroll, scrollBy, scrollToBottomUntil, serverFetch, snapshot, snapshotRaw, snapshotText, switchTab, switchTaskSpace, takeOverTaskSpace, taskSpace, typeText, updatePlugin, uploadFile, useOrCreateTaskSpace, useTaskSpace, wait, waitForAgentControl, waitForElement, waitForLoad, waitForNetworkIdle$1 as waitForNetworkIdle };

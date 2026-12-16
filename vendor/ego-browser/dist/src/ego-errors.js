@@ -1,4 +1,5 @@
 import { markHardStop } from "./output-sink.js";
+import { throwIfAmbientAborted } from "./plugin-hooks.js";
 const EGO_ERROR_CODES = [
   "EGO_BROWSER_UNAVAILABLE",
   "EGO_CDP_CHANNEL_UNAVAILABLE",
@@ -139,6 +140,7 @@ function buildEgoError(err, op) {
   return error;
 }
 async function invokeEgo(op, invoke) {
+  throwIfAmbientAborted();
   let result;
   try {
     result = await invoke();

@@ -16,6 +16,10 @@ let flushed = false;
 let lifecycleHooked = false;
 let finalizing = false;
 let hardStopsSuppressed = 0;
+let finalizers = [];
+let finalizersRun = null;
+let preface = [];
+const FINALIZER_TIMEOUT_MS = 5e3;
 function bufferOutput(chunk) {
   buffer.push(chunk);
 }
@@ -38,6 +42,47 @@ function markHardStop(message) {
     hardStopMessage = message;
   }
 }
+function registerRoundFinalizer(finalizer) {
+  finalizers.push(finalizer);
+}
+function runRoundFinalizers() {
+  if (finalizersRun) return finalizersRun;
+  const pending = finalizers;
+  finalizers = [];
+  finalizersRun = (async () => {
+    if (hardStopMessage !== null) return;
+    hardStopsSuppressed += 1;
+    try {
+      for (const finalizer of pending) {
+        await runFinalizer(finalizer);
+      }
+    } finally {
+      hardStopsSuppressed -= 1;
+    }
+  })();
+  return finalizersRun;
+}
+async function runFinalizer(finalizer) {
+  let timer;
+  try {
+    const result = await Promise.race([
+      finalizer(),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, FINALIZER_TIMEOUT_MS, void 0);
+      })
+    ]);
+    if (result?.text) {
+      preface.push(
+        result.text.endsWith("\n") ? result.text : `${result.text}
+`
+      );
+      result.commit?.();
+    }
+  } catch {
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function flushSink(stream, thrown) {
   if (flushed) return;
   flushed = true;
@@ -50,6 +95,7 @@ function flushSink(stream, thrown) {
       );
     }
   } else {
+    if (!thrown) for (const chunk of preface) stream.write(chunk);
     for (const chunk of buffer) stream.write(chunk);
     const status = formatRoundStatus(pageNotices);
     if (status.remainingNotices.length > 0) {
@@ -58,12 +104,16 @@ function flushSink(stream, thrown) {
     if (status.line) stream.write(status.line);
   }
   buffer = [];
+  preface = [];
 }
-async function finalizeRoundStatus() {
+async function finalizeRoundStatus({
+  thrown = false
+} = {}) {
   if (hardStopMessage !== null) return;
   hardStopsSuppressed += 1;
   try {
     await refreshRoundStatus();
+    if (!thrown) await runRoundFinalizers();
   } finally {
     hardStopsSuppressed -= 1;
   }
@@ -72,6 +122,9 @@ function resetSink() {
   buffer = [];
   hardStopMessage = null;
   flushed = false;
+  finalizers = [];
+  finalizersRun = null;
+  preface = [];
   finalizing = false;
   resetPageNotices();
   resetRoundStatus();
@@ -99,7 +152,7 @@ function installLifecycleFlush(stream, lifecycle = process) {
   } : stream;
   lifecycle.on("beforeExit", () => {
     if (flushed || finalizing) return;
-    if (hardStopMessage !== null || !roundStatusNeedsRefresh()) {
+    if (hardStopMessage !== null || !roundStatusNeedsRefresh() && finalizers.length === 0) {
       flushSink(writer, false);
       return;
     }
@@ -115,5 +168,7 @@ export {
   flushSink,
   installLifecycleFlush,
   markHardStop,
-  resetSink
+  registerRoundFinalizer,
+  resetSink,
+  runRoundFinalizers
 };

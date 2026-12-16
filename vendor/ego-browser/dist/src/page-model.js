@@ -1,6 +1,12 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 import {
+  notifyPageTouched,
+  onAmbientCleanup,
+  onAmbientInputPressed,
+  pluginRunner
+} from "./plugin-hooks.js";
+import {
   browserCdp,
   browserEgo,
   drainPageEvents,
@@ -14,6 +20,7 @@ import {
   PageUnresponsiveError,
   isBrowserRuntime,
   isExecutionContextLostError,
+  isFrameLifecycleError,
   isPageDialogOpenedError,
   isSessionLostError,
   networkActivity,
@@ -30,7 +37,7 @@ import {
 } from "./clipboard.js";
 import {
   captureScreenshotForSession,
-  snapshotRaw
+  captureSnapshot
 } from "./driver/observe.js";
 import {
   clickPointInPage,
@@ -82,10 +89,6 @@ import {
   PageRefRegistry,
   pageRefDocumentId
 } from "./page-ref-registry.js";
-import {
-  preparePageSnapshotResult,
-  rewriteSnapshotRefIds
-} from "./snapshot-result.js";
 import {
   clearSpacePageNotices,
   firstNoticeThisRound,
@@ -302,6 +305,8 @@ class PageMouse {
   #y = 0;
   #buttons = 0;
   #lastButton = "none";
+  /** Unregisters the cancellation reset of each pressed button's owner. */
+  #pendingResets = /* @__PURE__ */ new Map();
   constructor(run, runObserved, modifierMask) {
     this.#run = run;
     this.#runObserved = runObserved;
@@ -356,6 +361,15 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = button;
+    this.#pendingResets.get(button)?.();
+    this.#pendingResets.set(
+      button,
+      onAmbientInputPressed(() => {
+        this.#pendingResets.delete(button);
+        this.#buttons &= ~mouseButtonMask(button);
+        if (this.#lastButton === button) this.#lastButton = "none";
+      })
+    );
   }
   async up(options = {}) {
     validatePublicApiOptions("Page.mouse.up", options);
@@ -375,6 +389,8 @@ class PageMouse {
     );
     this.#buttons = nextButtons;
     this.#lastButton = "none";
+    this.#pendingResets.get(button)?.();
+    this.#pendingResets.delete(button);
   }
   async wheel(deltaX, deltaY, options = {}) {
     validatePublicApiOptions("Page.mouse.wheel", options);
@@ -532,7 +548,7 @@ const baseDefaultServices = {
     await invokeEgo("page.mouse.label", () => ego.setAgentTaskState(state2));
   },
   withTemporaryClipboardText,
-  snapshot: snapshotRaw,
+  snapshot: captureSnapshot,
   screenshot: captureScreenshotForSession,
   pendingDialog,
   prepareFileChooser,
@@ -1263,6 +1279,7 @@ function openedElsewhere(openerId, opener) {
 }
 function readyRoundStatus(ledger, tabs) {
   const titles = new Map(tabs.map((tab) => [tab.targetId, tab.title || ""]));
+  const urls = new Map(tabs.map((tab) => [tab.targetId, tab.url]));
   return {
     state: "ready",
     pages: sortPages(
@@ -1270,6 +1287,7 @@ function readyRoundStatus(ledger, tabs) {
         label,
         title: titles.get(page.targetId),
         targetId: page.targetId,
+        url: urls.get(page.targetId) || void 0,
         openedBy: page.openedBy,
         createdInTask: page.createdInTask
       }))
@@ -1500,17 +1518,18 @@ class Page {
         "page.snapshot root must be a non-empty snapshot ref or locator"
       );
     }
-    const page = await this.#resolve();
+    const page = await this.#resolve("snapshot");
     return this.#withPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
       let root;
       let rootFrameId;
       let rootContext;
       if (rootRefId) {
-        const refs = await this.#refMapForAction(
+        const { refMap: refs } = await this.#refMapForAction(
           page,
           sessionId,
-          options.root
+          [options.root],
+          "snapshot"
         );
         const entry = refs.get(rootRefId);
         if (!entry) {
@@ -1530,52 +1549,81 @@ class Page {
       }
       const { root: _root, ...snapshotOptions } = options;
       const snapshotScope = options.scope ?? "only_within_viewport";
-      const resolveLocatorRoot = async () => {
-        const iframeSessions = await this.#frameSessions(page);
+      let lostFrame;
+      const resolveLocatorRoot = async (iframeSessions2) => {
+        lostFrame = void 0;
         const resolved = await resolveElementBackendNode(
           {
-            sendRaw: (method, params = {}, targetSessionId) => this.#services.cdp(method, params, targetSessionId)
+            sendRaw: (method, params = {}, targetSessionId) => {
+              const request = this.#services.cdp(
+                method,
+                params,
+                targetSessionId
+              );
+              const id = params.frameId;
+              if (typeof id !== "string" || !iframeSessions2.has(id))
+                return request;
+              return request.catch((error) => {
+                if (isFrameLifecycleError(error)) lostFrame = { id, error };
+                throw error;
+              });
+            }
           },
           sessionId,
           options.root,
-          iframeSessions
+          iframeSessions2
         );
         root = resolved.backendNodeId;
         rootFrameId = resolved.frameId && resolved.frameId !== page.targetId ? resolved.frameId : void 0;
         rootContext = resolved.frameId ? { frameId: resolved.frameId, frameProvenance: "frame" } : { frameProvenance: "page" };
       };
-      const capture = async () => {
-        if (!rootRefId && options.root !== void 0) {
-          await resolveLocatorRoot();
-        }
-        const result2 = await this.#services.snapshot({
+      const capture = () => this.#services.snapshot(
+        {
           ...snapshotOptions,
           ...root === void 0 ? {} : { root },
           ...rootFrameId === void 0 ? {} : { frameId: rootFrameId },
           scope: snapshotScope,
           includeActionMarks: options.includeActionMarks ?? true,
           includeStableLocator: options.includeStableLocator ?? true
-        });
-        const iframeSessions = Array.isArray(result2?.refs) && result2.refs.length > 0 ? await this.#frameSessions(page) : /* @__PURE__ */ new Map();
-        await preparePageSnapshotResult(
-          this.#services,
-          sessionId,
-          iframeSessions,
-          result2,
-          rootContext
-        );
-        return result2;
-      };
-      let documents = await this.#pageDocuments(page, sessionId);
+        },
+        { targetId: page.targetId }
+      );
+      let { documents, iframeSessions } = await this.#pageDocuments(
+        page,
+        sessionId
+      );
       let result;
+      let invalidated = false;
+      let stored;
       for (let attempt = 0; ; attempt += 1) {
         const beforeDocuments = documents;
+        if (!rootRefId && options.root !== void 0) {
+          try {
+            await resolveLocatorRoot(iframeSessions);
+          } catch (error) {
+            if (!lostFrame || lostFrame.error !== error || attempt >= SNAPSHOT_DOCUMENT_CHANGE_RETRIES)
+              throw error;
+            const next = await this.#pageDocuments(page, sessionId);
+            if (next.iframeSessions.get(lostFrame.id) === iframeSessions.get(lostFrame.id))
+              throw error;
+            ({ documents, iframeSessions } = next);
+            continue;
+          }
+        }
         result = await capture();
-        documents = await this.#pageDocuments(page, sessionId);
+        ({ documents, iframeSessions } = await this.#pageDocuments(
+          page,
+          sessionId
+        ));
         if (rootRefId) {
+          stored = await this.#loadRefs(page, "snapshot");
           const registry = this.#services.pageRefs;
-          registry.invalidateChangedDocuments(page.targetId, documents);
-          if (!registry.forTarget(page.targetId).get(rootRefId)) {
+          invalidated = registry.invalidateChangedDocuments(
+            page.targetId,
+            documents
+          );
+          const current = registry.forTarget(page.targetId).get(rootRefId);
+          if (!current || current.backendNodeId !== root || current.frameId !== rootContext?.frameId) {
             throw new ElementResolutionError(
               `Stale ref: @${rootRefId}; take a new snapshot`,
               "permanent"
@@ -1595,53 +1643,36 @@ class Page {
           );
         }
       }
+      let capturedRoot;
       for (const ref of result?.refs || []) {
         ref.documentId = pageRefDocumentId(ref, documents);
+        if (rootRefId && ref.backendNodeId === root && ref.frameId === rootContext?.frameId)
+          capturedRoot = ref;
       }
-      await this.#loadRefs(page);
-      this.#services.pageRefs.invalidateChangedDocuments(
-        page.targetId,
-        documents
-      );
+      if (!stored) {
+        stored = await this.#loadRefs(page, "snapshot");
+        invalidated = this.#services.pageRefs.invalidateChangedDocuments(
+          page.targetId,
+          documents
+        );
+      }
       await this.#registerSnapshotRefs(
         page,
         result,
-        snapshotScope === "full_page"
+        snapshotScope === "full_page",
+        invalidated,
+        stored
       );
+      if (capturedRoot && String(capturedRoot.refId) !== rootRefId) {
+        throw new ElementResolutionError(
+          `Stale ref: @${rootRefId}; take a new snapshot`,
+          "permanent"
+        );
+      }
       const content = result?.content || "";
-      const header = await this.#snapshotHeader(page);
-      const overflow = snapshotScope === "only_within_viewport" ? await this.#viewportOverflowHint(sessionId) : "";
-      if (!overflow) return `${header}
+      return `${await this.#snapshotHeader(page)}
 ${content}`;
-      return `${header}
-${content.replace(/\n+$/, "")}
-${overflow}`;
     });
-  }
-  /**
-   * One trailing line for a viewport snapshot when the document scrolls past
-   * the viewport. The native viewport snapshot silently omits offscreen nodes,
-   * so without this line an agent cannot tell "no result yet" from "the result
-   * is below the fold". Any failure to read the metrics (pending dialog, lost
-   * frame, slow page) degrades to no hint rather than a failed snapshot.
-   */
-  async #viewportOverflowHint(sessionId) {
-    if (this.#services.pendingDialog(sessionId)) return "";
-    let metrics;
-    try {
-      metrics = await evaluateInSession(
-        this.#services,
-        sessionId,
-        VIEWPORT_METRICS_EXPRESSION,
-        false,
-        void 0,
-        VIEWPORT_METRICS_TIMEOUT_MS,
-        VIEWPORT_METRICS_TIMEOUT_MS
-      );
-    } catch {
-      return "";
-    }
-    return viewportOverflowHint(metrics);
   }
   async url() {
     return this.#evaluate("location.href", false);
@@ -1678,6 +1709,7 @@ ${overflow}`;
         if (settled) return;
         settled = true;
         unsubscribe();
+        unregister();
         if (timer) clearTimeout(timer);
         operation();
       };
@@ -1691,6 +1723,9 @@ ${overflow}`;
         });
       };
       const unsubscribe = subscribeUnhandledPageNotices(onNotice);
+      const unregister = onAmbientCleanup(
+        () => finish(() => reject(new Error("the site plugin was cancelled")))
+      );
       timer = setTimeout(() => {
         finish(
           () => reject(
@@ -1963,7 +1998,9 @@ ${overflow}`;
     const page = await this.#resolve();
     return this.#sharedPage(page, async ({ sessionId }) => {
       await this.#activate(page.targetId);
-      const refMap = await this.#refMapForAction(page, sessionId, selector);
+      const { refMap } = await this.#refMapForAction(page, sessionId, [
+        selector
+      ]);
       return waitForSelectorInPage(
         this.#services,
         sessionId,
@@ -2217,6 +2254,13 @@ ${overflow}`;
       }
     })();
   }
+  /**
+   * Run a site plugin command with this Page as its default Page. The plugin
+   * gets the same helpers as an Agent script; see plugins().
+   */
+  async runPlugin(ref, args, options) {
+    return pluginRunner()(this, this.#task, ref, args, options);
+  }
   async close() {
     const page = await this.#resolve();
     await this.#services.gate.withSpace(this.spaceId, async () => {
@@ -2263,19 +2307,20 @@ ${overflow}`;
       removeRoundStatusPage(this.spaceId, this.label);
     });
   }
-  async #resolve() {
+  async #resolve(mode) {
     if (this.#task[finishedTaskToken]) {
       throw new Error(
         `page ${this.label}: task space ${taskSpaceLocatorText(this.#task)} already finished; do not use Pages after task.finish(). To continue, claim the space again and use the same label`
       );
     }
     this.#task[touchRoundToken]();
-    const entry = await this.#services.ledger.getPage(this.spaceId, this.label).catch(async (error) => {
+    const entry = await this.#services.ledger.getPage(this.spaceId, this.label, mode).catch(async (error) => {
       throw await this.#task[describeMissingPageToken](this.label, error);
     });
     this.#targetId = entry.targetId;
     this.#openedBy = entry.openedBy;
     markPageObserved(this.spaceId, entry.targetId);
+    notifyPageTouched(this, this.#task);
     return { spaceId: this.spaceId, targetId: entry.targetId };
   }
   async #evaluate(expression, hasArgument, argument, activate = false) {
@@ -2338,19 +2383,60 @@ ${overflow}`;
           remainingMs,
           ...selectors
         ),
-        ({ refMap, iframeSessions }, services) => operation(sessionId, refMap, iframeSessions, services)
+        ({ refMap, iframeSessions, recheckRow }, services) => operation(
+          sessionId,
+          refMap,
+          iframeSessions,
+          recheckRow ? { ...services, recheckRow } : services
+        )
       ),
       { guardFileChooser: options.guardFileChooser }
     );
     return receipt;
   }
   async #resolveActionTargets(page, sessionId, remainingMs, ...selectors) {
-    const refMap = await this.#refMapForAction(page, sessionId, ...selectors);
+    const { refMap, stored } = await this.#refMapForAction(
+      page,
+      sessionId,
+      selectors
+    );
     const iframeSessions = await this.#frameSessions(
       page,
       Math.max(1, remainingMs)
     );
-    return { refMap, iframeSessions };
+    const checks = [];
+    for (const selector of selectors) {
+      const id = parseRef(selector);
+      if (!id) continue;
+      const saved = refMap.get(id);
+      if (!saved?.rowContext) continue;
+      const rowContext = saved.rowContext;
+      checks.push(async () => {
+        const check = saved.frameProvenance === "unknown" ? void 0 : await this.#services.snapshot({
+          scope: "subtree",
+          targetId: page.targetId,
+          root: saved.backendNodeId,
+          frameId: saved.frameId ?? "",
+          expectedRowContext: rowContext,
+          includeStableLocator: false
+        });
+        if (check?.rowMatches === true) return;
+        if (check?.rowMatches === false && stored) {
+          this.#services.pageRefs.retireRow(page.targetId, id);
+          await this.#saveRefs(stored);
+        }
+        throw new ElementResolutionError(
+          `Stale ref: @${id}; take a new snapshot`,
+          "permanent"
+        );
+      });
+    }
+    if (!checks.length) return { refMap, iframeSessions };
+    const recheckRow = async () => {
+      for (const check of checks) await check();
+    };
+    await recheckRow();
+    return { refMap, iframeSessions, recheckRow };
   }
   /**
    * Report how long the page has been idle when an action target is missing.
@@ -2811,17 +2897,17 @@ ${overflow}`;
   async #stopPendingNavigation(sessionId) {
     return stopPendingNavigationInSession(this.#services, sessionId);
   }
-  async #refMapForAction(page, sessionId, ...selectors) {
+  async #refMapForAction(page, sessionId, selectors, mode) {
     if (!selectors.some((selector) => parseRef(selector))) {
-      return this.#services.pageRefs.forTarget(page.targetId);
+      return { refMap: this.#services.pageRefs.forTarget(page.targetId) };
     }
-    await this.#loadRefs(page);
+    const stored = await this.#loadRefs(page, mode);
     const registry = this.#services.pageRefs;
-    registry.invalidateChangedDocuments(
+    const changed = registry.invalidateChangedDocuments(
       page.targetId,
-      await this.#pageDocuments(page, sessionId)
+      (await this.#pageDocuments(page, sessionId)).documents
     );
-    await this.#saveRefs(page);
+    if (changed) await this.#saveRefs(stored);
     const refs = registry.forTarget(page.targetId);
     for (const selector of selectors) {
       const refId = parseRef(selector);
@@ -2839,7 +2925,7 @@ ${overflow}`;
         );
       }
     }
-    return refs;
+    return { refMap: refs, stored };
   }
   async #pageDocuments(page, sessionId) {
     const iframeSessions = await this.#frameSessions(page);
@@ -2879,51 +2965,60 @@ ${overflow}`;
     );
     for (const frame of frames) visit(frame);
     documents.set("", root);
-    return documents;
+    return { documents, iframeSessions };
   }
-  async #loadRefs(page) {
+  async #loadRefs(page, mode) {
     const stored = await this.#services.ledger.getPage(
       page.spaceId,
-      this.label
+      this.label,
+      "snapshot"
     );
-    this.#services.pageRefs.restore(page.targetId, stored.refs);
-  }
-  async #saveRefs(page) {
-    const refs = this.#services.pageRefs.exportState(page.targetId);
-    if (refs)
-      await this.#services.ledger.setPageRefs(page.spaceId, this.label, refs);
-  }
-  async #invalidateRefs(page) {
-    await this.#loadRefs(page);
-    this.#services.pageRefs.invalidate(page.targetId);
-    await this.#saveRefs(page);
-  }
-  async #registerSnapshotRefs(page, result, replace) {
-    const nativeRefs = result?.refs || [];
-    const originalIds = nativeRefs.map(
-      (ref) => String(ref.refId ?? ref.backendNodeId)
-    );
-    const registry = this.#services.pageRefs;
-    const refs = replace ? registry.replace(page.targetId, nativeRefs) : registry.merge(page.targetId, nativeRefs);
-    if (typeof result?.content === "string") {
-      result.content = rewriteSnapshotRefIds(
-        result.content,
-        new Map(
-          nativeRefs.map((ref, index) => [
-            originalIds[index],
-            String(ref.refId)
-          ])
-        )
+    if (stored.targetId !== page.targetId) {
+      throw new ElementResolutionError(
+        "Page changed during snapshot; take a new snapshot",
+        "transient"
       );
     }
-    await this.#saveRefs(page);
-    return refs;
+    this.#services.pageRefs.restore(page.targetId, stored.refs, mode);
+    return stored;
+  }
+  async #saveRefs(stored) {
+    const refs = this.#services.pageRefs.exportState(stored.targetId);
+    if (refs) {
+      await this.#services.ledger.setPageRefs(
+        this.spaceId,
+        this.label,
+        refs,
+        stored
+      );
+      stored.refs = refs;
+    }
+  }
+  async #invalidateRefs(page) {
+    const stored = await this.#loadRefs(page, "snapshot");
+    this.#services.pageRefs.invalidate(page.targetId);
+    await this.#saveRefs(stored);
+  }
+  async #registerSnapshotRefs(page, result, replace, invalidated, stored) {
+    const nativeRefs = result?.refs || [];
+    if (result && (result.snapshotVersion !== 2 || nativeRefs.length > 0 && result.pageRefIds !== null)) {
+      throw new Error(
+        "page.snapshot: this ego lite does not return snapshot protocol 2; update ego lite to the version that matches this SDK"
+      );
+    }
+    const dirty = this.#services.pageRefs.registerSnapshot(
+      page.targetId,
+      nativeRefs,
+      replace,
+      nativeRefs.length > 0 ? result : void 0
+    );
+    if (invalidated || dirty) await this.#saveRefs(stored);
   }
   async #snapshotHeader(page) {
     try {
       const [tabs, ledger] = await Promise.all([
         this.#services.listTabs(),
-        this.#services.ledger.read(this.spaceId)
+        this.#services.ledger.read(this.spaceId, "snapshot")
       ]);
       return snapshotSourceHeader({
         currentLabel: this.label,
@@ -2940,23 +3035,6 @@ ${overflow}`;
     await this.#services.cdp("Target.activateTarget", { targetId });
     this.#services.setPreferredTarget(targetId);
   }
-}
-const VIEWPORT_METRICS_TIMEOUT_MS = 2e3;
-const VIEWPORT_METRICS_EXPRESSION = "({viewportHeight:innerHeight,scrollY:scrollY,pageHeight:document.documentElement.scrollHeight})";
-function viewportOverflowHint(metrics) {
-  if (!metrics || typeof metrics !== "object") return "";
-  const { viewportHeight, scrollY, pageHeight } = metrics;
-  if (!Number.isFinite(viewportHeight) || !Number.isFinite(scrollY) || !Number.isFinite(pageHeight)) {
-    return "";
-  }
-  const top = Math.round(scrollY);
-  const viewport = Math.round(viewportHeight);
-  const page = Math.round(pageHeight);
-  const above = top > 1;
-  const below = page - (top + viewport) > 1;
-  if (!above && !below) return "";
-  const where = above && below ? "above and below" : above ? "above" : "below";
-  return `[more content ${where} the viewport: scrollY=${top}, viewport ${viewport} / page ${page} px; scroll or use snapshot({ scope: "full_page" })]`;
 }
 function pageSnapshotOptionsError(message) {
   const signature = publicApiEntry("Page.snapshot")?.signature;
@@ -3556,6 +3634,5 @@ export {
   createTaskSpaceHandle,
   initializeTaskSpaceHandle,
   rollbackCreatedTaskSpace,
-  touchTaskSpaceForRound,
-  viewportOverflowHint
+  touchTaskSpaceForRound
 };

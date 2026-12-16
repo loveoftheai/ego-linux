@@ -17,6 +17,7 @@ import {
 import { runMain } from "./run.js";
 import { installStaleEgoBrowserGuard } from "./skill-migration.js";
 import { emitUpdateNotice } from "./update-notice.js";
+import { installBackgroundMaintenance } from "./plugins/background.js";
 import { installPageContextGuard } from "./page-context-guard.js";
 import { disposeDownloadArtifacts } from "./driver/downloads.js";
 export * from "./helpers.js";
@@ -74,6 +75,9 @@ function installEgoSdk(target = globalThis, options = {}) {
   if (usingDefaultCliLog) {
     resetSink();
     installLifecycleFlush(process.stdout);
+    installBackgroundMaintenance(
+      target.ego && typeof target.ego === "object" ? target.ego : void 0
+    );
   }
   if (target.ego && typeof target.ego === "object") {
     void emitUpdateNotice(target.ego, (line) => {

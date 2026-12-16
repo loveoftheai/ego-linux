@@ -7,6 +7,7 @@ import { parse } from "acorn";
 import { formatCliLogValue } from "./format.js";
 import * as helpers from "./helpers.js";
 import { addPageContextHint } from "./page-context-guard.js";
+import { installBackgroundMaintenance } from "./plugins/background.js";
 import {
   bufferOutput,
   createRoundConsole,
@@ -58,6 +59,10 @@ async function runMain(options = {}) {
 }
 async function execute(code, stdout) {
   resetSink();
+  const ego = globalThis.ego;
+  installBackgroundMaintenance(
+    ego && typeof ego === "object" ? ego : void 0
+  );
   const context = await executionContext();
   const globalHelpers = { ...context };
   delete globalHelpers.console;
@@ -77,7 +82,7 @@ ${code}`);
   try {
     await fn(...values);
   } catch (error) {
-    await finalizeRoundStatus();
+    await finalizeRoundStatus({ thrown: true });
     flushSink(stdout, true);
     throw addPageContextHint(error);
   }

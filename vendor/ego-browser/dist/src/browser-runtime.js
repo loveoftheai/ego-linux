@@ -1,3 +1,10 @@
+import {
+  ambientAbortSignal,
+  onAmbientCleanup,
+  abortableWait,
+  runAsSharedWork,
+  throwIfAmbientAborted
+} from "./plugin-hooks.js";
 import { state } from "./state.js";
 import {
   buildEgoError,
@@ -5,6 +12,7 @@ import {
   isEgoUserControlError
 } from "./ego-errors.js";
 const DEFAULT_RESPONSE_TIMEOUT_MS = 15e3;
+const CLEANUP_AFTER_CANCEL_TIMEOUT_MS = 1e3;
 function responseTimeoutMs() {
   const configured = Number(process.env.EGO_BROWSER_RESPONSE_TIMEOUT_MS);
   return Number.isInteger(configured) && configured > 0 ? configured : DEFAULT_RESPONSE_TIMEOUT_MS;
@@ -354,7 +362,130 @@ function subscribePageEvents(targetId, listener) {
     if (listeners?.size === 0) pageEventSubscribers.delete(targetId);
   };
 }
+function isAllowedAfterCancel(method, params) {
+  const type = params?.type;
+  return method === "Input.dispatchKeyEvent" && type === "keyUp" || method === "Input.dispatchMouseEvent" && type === "mouseReleased" || method === "Input.dispatchTouchEvent" && (type === "touchEnd" || type === "touchCancel") || method === "Input.dispatchDragEvent" && type === "dragCancel" || method === "Page.setInterceptFileChooserDialog" && params?.enabled === false || method === "Runtime.releaseObject" || method === "Runtime.releaseObjectGroup";
+}
+let gateSpaceProvider = () => void 0;
+function setGateSpaceProvider(provider) {
+  gateSpaceProvider = provider;
+}
+const heldInput = /* @__PURE__ */ new WeakMap();
+const pressOwners = /* @__PURE__ */ new Map();
+function pressKey(method, params, sessionId) {
+  const type = params?.type;
+  if (method === "Input.dispatchKeyEvent" && (type === "keyDown" || type === "rawKeyDown")) {
+    return `key:${sessionId}:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mousePressed") {
+    return `mouse:${sessionId}:${params.button}`;
+  }
+  if (method === "Input.dispatchTouchEvent" && type === "touchStart") {
+    return `touch:${sessionId}`;
+  }
+  return void 0;
+}
+function releaseKey(method, params, sessionId) {
+  const type = params?.type;
+  if (method === "Input.dispatchKeyEvent" && type === "keyUp") {
+    return `key:${sessionId}:${params.code || params.key}`;
+  }
+  if (method === "Input.dispatchMouseEvent" && type === "mouseReleased") {
+    return `mouse:${sessionId}:${params.button}`;
+  }
+  if (method === "Input.dispatchTouchEvent" && (type === "touchEnd" || type === "touchCancel")) {
+    return `touch:${sessionId}`;
+  }
+  return void 0;
+}
+function trackHeldInput(method, params, sessionId) {
+  if (!method.startsWith("Input.")) return void 0;
+  const signal = ambientAbortSignal();
+  const released = releaseKey(method, params, sessionId);
+  if (released) {
+    const owner = pressOwners.get(released);
+    const mine2 = signal ? heldInput.get(signal) : void 0;
+    return () => {
+      mine2?.delete(released);
+      if (pressOwners.get(released) !== owner) return;
+      owner?.delete(released);
+      pressOwners.delete(released);
+    };
+  }
+  const pressed = pressKey(method, params, sessionId);
+  if (!pressed) return void 0;
+  const previous = pressOwners.get(pressed);
+  const mine = signal ? heldInput.get(signal) : void 0;
+  if (previous && previous !== mine) previous.delete(pressed);
+  pressOwners.delete(pressed);
+  if (!signal) return void 0;
+  let held = mine;
+  if (!held) heldInput.set(signal, held = /* @__PURE__ */ new Map());
+  pressOwners.set(pressed, held);
+  const target = {
+    method,
+    sessionId,
+    targetId: sessionId ? sessionTargets.get(sessionId) : void 0,
+    spaceId: gateSpaceProvider()
+  };
+  if (method === "Input.dispatchKeyEvent") {
+    held.set(pressed, {
+      ...target,
+      params: {
+        type: "keyUp",
+        key: params.key,
+        code: params.code,
+        windowsVirtualKeyCode: params.windowsVirtualKeyCode,
+        nativeVirtualKeyCode: params.nativeVirtualKeyCode
+      }
+    });
+  } else if (method === "Input.dispatchMouseEvent") {
+    held.set(pressed, {
+      ...target,
+      params: {
+        // CDP cannot cancel a press, and a release over the pressed element
+        // clicks it, so a cancelled plugin's click would still happen. The
+        // browser clicks the common ancestor of the press and release
+        // targets: release outside the viewport, where that is only <html>.
+        type: "mouseReleased",
+        x: -10,
+        y: -10,
+        button: params.button,
+        clickCount: params.clickCount ?? 1
+      }
+    });
+  } else {
+    held.set(pressed, {
+      ...target,
+      params: { type: "touchCancel", touchPoints: [] }
+    });
+  }
+  return void 0;
+}
+function forgetHeldPress(method, params, sessionId) {
+  const signal = ambientAbortSignal();
+  const pressed = pressKey(method, params, sessionId);
+  if (!pressed) return;
+  const held = signal && heldInput.get(signal);
+  if (pressOwners.get(pressed) === held) pressOwners.delete(pressed);
+  held?.delete(pressed);
+}
+function heldInputEntries(signal) {
+  return [...heldInput.get(signal) ?? []];
+}
+const inputCleanedUp = /* @__PURE__ */ new WeakSet();
+function markInputCleanedUp(signal) {
+  inputCleanedUp.add(signal);
+}
+function markInputReleased(signal, key) {
+  heldInput.get(signal)?.delete(key);
+}
 function rawCdp(method, params = {}, sessionId = void 0, timeoutMs = responseTimeoutMs()) {
+  try {
+    if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
+  } catch (error) {
+    return Promise.reject(error);
+  }
   const runtime = browserEgo();
   bindRuntimeCallbacks(runtime);
   const id = nextMessageId++;
@@ -364,8 +495,19 @@ function rawCdp(method, params = {}, sessionId = void 0, timeoutMs = responseTim
     params,
     ...sessionId ? { sessionId } : {}
   });
+  const cancelSignal = ambientAbortSignal();
+  if (cancelSignal?.aborted) {
+    timeoutMs = Math.min(timeoutMs, CLEANUP_AFTER_CANCEL_TIMEOUT_MS);
+  }
   return new Promise((resolve, reject) => {
+    const onCancel = () => {
+      if (!pending.has(id)) return;
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(cancelSignal.reason);
+    };
     const timer = setTimeout(() => {
+      cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
       const dialog = sessionId && !DIALOG_SAFE_METHOD(method) ? pendingDialog(sessionId) : null;
       reject(
@@ -379,31 +521,52 @@ function rawCdp(method, params = {}, sessionId = void 0, timeoutMs = responseTim
       sessionId,
       resolve: (response) => {
         clearTimeout(timer);
+        cancelSignal?.removeEventListener("abort", onCancel);
         resolve(response);
       },
       reject: (error) => {
         clearTimeout(timer);
+        cancelSignal?.removeEventListener("abort", onCancel);
         reject(error);
       }
     });
+    cancelSignal?.addEventListener("abort", onCancel, { once: true });
     try {
       runtime.sendCDPMessage(payload);
     } catch (error) {
       clearTimeout(timer);
+      cancelSignal?.removeEventListener("abort", onCancel);
       pending.delete(id);
       reject(buildEgoError(error));
     }
   });
 }
 async function browserCdp(method, params = {}, sessionId = void 0, timeoutMs = responseTimeoutMs()) {
+  if (!isAllowedAfterCancel(method, params)) throwIfAmbientAborted();
+  const ambient = ambientAbortSignal();
+  if (ambient?.aborted && inputCleanedUp.has(ambient) && method.startsWith("Input.")) {
+    return {};
+  }
+  return sendBrowserCdp(method, params, sessionId, timeoutMs);
+}
+async function sendBrowserCdp(method, params = {}, sessionId = void 0, timeoutMs = responseTimeoutMs()) {
   if (state.cdpOverride) {
-    return state.cdpOverride(method, params, sessionId, timeoutMs);
+    const released2 = trackHeldInput(method, params, sessionId);
+    const response = await state.cdpOverride(
+      method,
+      params,
+      sessionId,
+      timeoutMs
+    );
+    released2?.();
+    return response;
   }
   const explicit = sessionId !== void 0;
   let effective = sessionId;
   if (!explicit && !BROWSER_LEVEL(method)) {
     effective = await ensureSession();
   }
+  const released = trackHeldInput(method, params, effective);
   const dialog = effective && !DIALOG_SAFE_METHOD(method) ? pendingDialog(effective) : null;
   if (dialog) {
     throw new PageDialogOpenedError(method, effective, dialog, {
@@ -413,6 +576,7 @@ async function browserCdp(method, params = {}, sessionId = void 0, timeoutMs = r
   try {
     const response = await rawCdp(method, params, effective, timeoutMs);
     recordCommandState(method, params, effective, response);
+    released?.();
     return response;
   } catch (error) {
     const lost = SESSION_LOST.test(error?.message || "");
@@ -420,8 +584,12 @@ async function browserCdp(method, params = {}, sessionId = void 0, timeoutMs = r
       const lostTargetId = effective ? sessionTargets.get(effective) : defaultTargetId;
       if (lostTargetId) clearTargetSession(lostTargetId);
       const fresh = await ensureSession(lostTargetId);
+      forgetHeldPress(method, params, effective);
+      const releasedFresh = trackHeldInput(method, params, fresh);
       const response = await rawCdp(method, params, fresh, timeoutMs);
       recordCommandState(method, params, fresh, response);
+      released?.();
+      releasedFresh?.();
       return response;
     }
     throw error;
@@ -492,9 +660,9 @@ async function ensureSession(requestedTargetId = void 0, timeoutMs = responseTim
   defaultTargetId = targetId;
   const target = targetState(targetId);
   if (target.sessionInflight) {
-    return target.sessionInflight;
+    return abortableWait(target.sessionInflight);
   }
-  target.sessionInflight = (async () => {
+  target.sessionInflight = runAsSharedWork(async () => {
     try {
       if (!target.sessionId) {
         const attached = await rawCdp(
@@ -520,8 +688,11 @@ async function ensureSession(requestedTargetId = void 0, timeoutMs = responseTim
     } finally {
       target.sessionInflight = null;
     }
-  })();
-  return target.sessionInflight;
+  });
+  return abortableWait(target.sessionInflight);
+}
+function sessionAttachInProgress(targetId) {
+  return targetStates.get(targetId)?.sessionInflight ?? null;
 }
 async function ensureFrameSessions(pageTargetId, timeoutMs = responseTimeoutMs()) {
   if (typeof pageTargetId !== "string" || pageTargetId.length === 0) {
@@ -773,6 +944,7 @@ async function pageNetworkSessions(sessionId, timeoutMs = responseTimeoutMs()) {
   }
   return [.../* @__PURE__ */ new Set([currentMainSession, ...frameSessions.values()])];
 }
+const CHOOSER_DISABLE_TIMEOUT_MS = 2e3;
 function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
   const targetId = sessionTargets.get(sessionId);
   const target = targetId ? targetStates.get(targetId) : void 0;
@@ -804,7 +976,8 @@ function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
         interception.cancelPromise = rawCdp(
           "DOM.setFileInputFiles",
           { files: [], backendNodeId: value.backendNodeId },
-          sessionId
+          sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS
         ).catch(() => {
         });
       }
@@ -812,28 +985,38 @@ function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
     peek() {
       return observed;
     },
-    async dispose(reason) {
-      if (target.fileChooserInterception !== interception) return;
+    dispose(reason) {
+      if (interception.disposal) return interception.disposal;
+      if (target.fileChooserInterception !== interception) {
+        return Promise.resolve();
+      }
       target.fileChooserInterception = null;
       clearTimeout(interception.timer);
       if (!observed && reason) rejectEvent(reason);
-      await interception.ready.catch(() => {
-      });
-      await interception.cancelPromise;
-      const disable = rawCdp(
-        "Page.setInterceptFileChooserDialog",
-        { enabled: false },
-        sessionId
-      ).catch(() => {
-      });
-      if (target.pendingDialog) {
-        void disable;
-        return;
-      }
-      await disable;
+      interception.disposal = (async () => {
+        await interception.ready.catch(() => {
+        });
+        await interception.cancelPromise;
+        const disable = rawCdp(
+          "Page.setInterceptFileChooserDialog",
+          { enabled: false },
+          sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS
+        ).catch(() => {
+        });
+        if (target.pendingDialog) {
+          void disable;
+          return;
+        }
+        await disable;
+      })();
+      return interception.disposal;
     }
   };
   target.fileChooserInterception = interception;
+  onAmbientCleanup(
+    () => interception.dispose(new Error("the site plugin was cancelled"))
+  );
   interception.ready = rawCdp(
     "Page.setInterceptFileChooserDialog",
     { enabled: true },
@@ -850,7 +1033,8 @@ function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
         void rawCdp(
           "Page.setInterceptFileChooserDialog",
           { enabled: false },
-          sessionId
+          sessionId,
+          CHOOSER_DISABLE_TIMEOUT_MS
         ).catch(() => {
         });
       }
@@ -858,6 +1042,13 @@ function prepareFileChooser(sessionId, { timeoutMs, cancel }) {
   }).catch((error) => {
     if (target.fileChooserInterception === interception) {
       target.fileChooserInterception = null;
+      void rawCdp(
+        "Page.setInterceptFileChooserDialog",
+        { enabled: false },
+        sessionId,
+        CHOOSER_DISABLE_TIMEOUT_MS
+      ).catch(() => {
+      });
     }
     rejectEvent(error);
     throw error;
@@ -964,9 +1155,11 @@ async function enableOopifAutoAttach(sessionId, timeoutMs = responseTimeoutMs())
 function sharedSetupCommand(target, key, method, params, sessionId, timeoutMs, onSuccess) {
   let inflight = target[key];
   if (!inflight) {
-    inflight = rawCdp(method, params, sessionId).then(() => {
-      if (target.sessionId === sessionId) onSuccess();
-    });
+    inflight = runAsSharedWork(() => rawCdp(method, params, sessionId)).then(
+      () => {
+        if (target.sessionId === sessionId) onSuccess();
+      }
+    );
     target[key] = inflight;
     const clear = () => {
       if (target[key] === inflight) target[key] = null;
@@ -977,7 +1170,7 @@ function sharedSetupCommand(target, key, method, params, sessionId, timeoutMs, o
 }
 function waitForSharedCdpRequest(request, method, sessionId, timeoutMs) {
   const callerTimeoutMs = Math.max(1, timeoutMs);
-  return new Promise((resolve, reject) => {
+  const wait = new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       const dialog = DIALOG_SAFE_METHOD(method) ? null : pendingDialog(sessionId);
       reject(
@@ -986,17 +1179,25 @@ function waitForSharedCdpRequest(request, method, sessionId, timeoutMs) {
         }) : new CdpRequestTimeoutError(method, callerTimeoutMs, sessionId)
       );
     }, callerTimeoutMs);
+    const signal = ambientAbortSignal();
+    const stop = () => clearTimeout(timer);
+    signal?.addEventListener("abort", stop, { once: true });
+    const settle = () => {
+      stop();
+      signal?.removeEventListener("abort", stop);
+    };
     request.then(
       () => {
-        clearTimeout(timer);
+        settle();
         resolve();
       },
       (error) => {
-        clearTimeout(timer);
+        settle();
         reject(error);
       }
     );
   });
+  return abortableWait(wait);
 }
 function initializeAutoAttachedTarget(sessionId, waitingForDebugger) {
   enableEgoAutomation(sessionId);
@@ -1325,6 +1526,7 @@ export {
   ensureFrameSessions,
   ensureNetworkTracking,
   ensureSession,
+  heldInputEntries,
   invalidateSession,
   isBrowserRuntime,
   isCdpRequestTimeoutError,
@@ -1335,12 +1537,16 @@ export {
   isPageUnresponsiveError,
   isRetryableFrameLifecycleError,
   isSessionLostError,
+  markInputCleanedUp,
+  markInputReleased,
   networkActivity,
   pageNetworkSessions,
   pendingDialog,
   prepareFileChooser,
   releaseRuntimeCallbacks,
   responseTimeoutMs,
+  sessionAttachInProgress,
+  setGateSpaceProvider,
   setPreferredTarget,
   subscribeBrowserEvents,
   subscribePageEvents

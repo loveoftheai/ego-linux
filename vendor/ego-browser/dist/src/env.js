@@ -20,6 +20,11 @@ function runtimeStateDir() {
     process.env.EGO_BROWSER_STATE_DIR || join(homedir(), ".ego-browser", "state")
   );
 }
+function pluginHomeDir() {
+  return resolvePath(
+    process.env.EGO_BROWSER_PLUGIN_HOME || join(homedir(), ".ego-browser", "plugins")
+  );
+}
 function resolvePath(path) {
   if (path.startsWith("~")) {
     return resolve(
@@ -42,5 +47,6 @@ function loadEnv() {
 export {
   agentWorkspace,
   loadEnv,
+  pluginHomeDir,
   runtimeStateDir
 };

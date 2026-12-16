@@ -1,14 +1,26 @@
 // Snapshot engine for the Linux CDP binding layer.
 //
-// Produces the same `{ content, refs }` shape as the native `ego.snapshot()`
-// in the closed-source ego lite app (see repo/docs/native-bindings-api.md):
+// Produces snapshot protocol 2, the same shape as the native
+// `ego.snapshot()` in the closed-source ego lite app (see
+// repo/docs/native-bindings-api.md):
 //
+//   snapshotVersion: 2
 //   content: text tree, first line `root`, two-space indentation, node lines
 //            `role "name" [ref=N, loc=..., url=...]` (parts appear only when
-//            present).
-//   refs:    [{ refId, backendNodeId, role, name, loc? }] for every
-//            actionable node, refId unique within the snapshot, assigned in
-//            document order.
+//            present). Redundant container wrappers are compacted away and
+//            the viewport footer is appended here, because the SDK now
+//            passes the browser's text through unchanged. With
+//            `deferRefText`, content is a lazy property: it renders on first
+//            read, replacing each ref id whose `pageRefIds` slot the SDK
+//            filled with the public Page ref id.
+//   refs:    [{ refId, backendNodeId, role, name, frameProvenance,
+//            frameId?, loc?, rowContext? }] for every actionable node,
+//            refId unique within the snapshot, assigned in document order.
+//            A ref inside a table row carries `rowContext`, a fingerprint
+//            of the row node plus its static text, so a virtualized list
+//            reusing the node for another record retires the ref; the
+//            `expectedRowContext` request re-checks it and returns
+//            `{ rowMatches }` without publishing refs.
 //
 // Data source: CDP `Accessibility.getFullAXTree` (AX role/name plus
 // `backendDOMNodeId` per node) — the same AX+DOM correlation the native
@@ -27,6 +39,12 @@ const ROLE_MAP = {
   region: "container",
   StaticText: "text",
   listitem: "list_item",
+  // A plain <table> without header semantics reports LayoutTable* roles;
+  // the native vocabulary prints the same table roles either way, and a
+  // layout row still carries a row fingerprint.
+  LayoutTable: "table",
+  LayoutTableRow: "table_row",
+  LayoutTableCell: "table_cell",
   cell: "table_cell",
   gridcell: "table_cell",
   textbox: "textfield",
@@ -78,6 +96,150 @@ function escapeName(name) {
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
     .replace(/\s*\n\s*/g, " ");
+}
+
+const ROW_ROLES = new Set(["row", "table_row"]);
+
+/**
+ * Fingerprint of a table row: the row node plus its static text. A
+ * virtualized list that rebinds the same DOM node to another record changes
+ * the static text, so the fingerprint changes even though every
+ * backendNodeId survives. Rendered as an unsigned 64-bit decimal string,
+ * like the native value.
+ */
+function rowContextHash(rowBackendNodeId, frameId, staticTexts) {
+  const input = JSON.stringify([rowBackendNodeId, frameId || "", staticTexts]);
+  // FNV-1a 64-bit.
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = (1n << 64n) - 1n;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= BigInt(input.charCodeAt(i));
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(10);
+}
+
+/**
+ * Static text of a converted row subtree, in document order. Text inside
+ * actionable elements (button labels, link text) and inside iframes is not
+ * static row identity, so those subtrees are skipped.
+ */
+function staticTextsOfConvertedRow(rowNode) {
+  const texts = [];
+  const visit = (node) => {
+    for (const child of node.children) {
+      if (child.role === "iframe" || ACTIONABLE_ROLES.has(child.role)) {
+        continue;
+      }
+      if (child.role === "text" && !ZERO_WIDTH_OR_SPACE.test(child.name)) {
+        texts.push(child.name);
+      }
+      visit(child);
+    }
+  };
+  visit(rowNode);
+  return texts;
+}
+
+/** The same static text read from a raw AX row subtree. */
+function staticTextsOfAxRow(rowAxNode, byId) {
+  const texts = [];
+  const visit = (axNode, insideTable) => {
+    for (const childId of axNode.childIds || []) {
+      const child = byId.get(childId);
+      if (!child) continue;
+      const axRole = axString(child.role);
+      const role = printedRole(axRole, insideTable);
+      if (role === "iframe" || ACTIONABLE_ROLES.has(role)) continue;
+      const name = axString(child.name);
+      if (axRole === "StaticText" && !ZERO_WIDTH_OR_SPACE.test(name)) {
+        texts.push(name);
+      }
+      visit(
+        child,
+        insideTable || axRole === "table" || axRole === "grid" || axRole === "treegrid" || axRole === "LayoutTable",
+      );
+    }
+  };
+  visit(rowAxNode, true);
+  return texts;
+}
+
+/**
+ * Row fingerprint for a raw AX node: climb to its row ancestor (or itself)
+ * and fingerprint that row. Undefined when the node is not inside a row.
+ */
+function rowContextFromAxNode(axNode, byId, parentOf, frameId) {
+  let current = axNode;
+  while (current) {
+    const axRole = axString(current.role);
+    if ((axRole === "row" || axRole === "LayoutTableRow") && typeof current.backendDOMNodeId === "number") {
+      return rowContextHash(
+        current.backendDOMNodeId,
+        frameId,
+        staticTextsOfAxRow(current, byId),
+      );
+    }
+    const parentId = parentOf.get(current.nodeId);
+    current = parentId === undefined ? undefined : byId.get(parentId);
+  }
+  return undefined;
+}
+
+/**
+ * Stamp `rowContext` on every node inside a table row. Runs before any
+ * pruning (viewport / interactive-only) so the fingerprint is computed
+ * from the full row, and again after iframe grafting for rows that live in
+ * grafted documents. Crossing an iframe boundary resets the row: a ref in
+ * the iframe document is re-checked against that document's rows, which do
+ * not include the host row.
+ */
+function annotateRowContexts(forest, inheritedRowContext) {
+  const visit = (node, currentRowContext) => {
+    let rowContext = currentRowContext;
+    if (ROW_ROLES.has(node.role) && typeof node.backendNodeId === "number") {
+      if (node.rowContext === undefined) {
+        node.rowContext = rowContextHash(
+          node.backendNodeId,
+          node.frameId,
+          staticTextsOfConvertedRow(node),
+        );
+      }
+      rowContext = node.rowContext;
+    }
+    if (rowContext !== undefined && node.rowContext === undefined) {
+      node.rowContext = rowContext;
+    }
+    const childContext = node.role === "iframe" ? undefined : rowContext;
+    for (const child of node.children) visit(child, childContext);
+  };
+  for (const top of forest) visit(top, inheritedRowContext);
+}
+
+/**
+ * Compact redundant container wrappers out of the rendered tree: an unnamed
+ * container with no children disappears, one with a single child is replaced
+ * by that child. The SDK used to do this to the native text; snapshot
+ * protocol 2 makes the browser responsible for the final text.
+ */
+function compactForest(forest) {
+  const compactChildren = (node) => {
+    const out = [];
+    for (const child of node.children) {
+      compactChildren(child);
+      if (child.role === "container" && !child.name) {
+        if (child.children.length === 0) continue;
+        if (child.children.length === 1) {
+          out.push(child.children[0]);
+          continue;
+        }
+      }
+      out.push(child);
+    }
+    node.children = out;
+  };
+  for (const top of forest) compactChildren(top);
 }
 
 /**
@@ -151,6 +313,60 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
     throw snapshotError("Snapshot has no root node", "EGO_SNAPSHOT_FAILED");
   }
 
+  // Row re-check for a saved ref (protocol 2): the SDK asks whether the
+  // node still sits in the row it was captured in, before acting on it.
+  // Publishes no refs; a missing node or a changed row both answer false,
+  // which the SDK reports as a stale ref.
+  if (options.expectedRowContext !== undefined) {
+    if (
+      typeof options.expectedRowContext !== "string" ||
+      scope !== "subtree" ||
+      typeof options.frameId !== "string"
+    ) {
+      throw snapshotError(
+        "ego.snapshot() expectedRowContext requires scope: 'subtree', root, and frameId.",
+        "EGO_INVALID_ARGUMENT",
+        true,
+      );
+    }
+    let rowContext;
+    if (options.frameId === "") {
+      const target = axNodes.find(
+        (node) => node.backendDOMNodeId === options.root,
+      );
+      if (target) {
+        rowContext = rowContextFromAxNode(target, byId, parentOf, undefined);
+      }
+    } else {
+      const framed = await findAxNodeInFrame(
+        transport,
+        sessionId,
+        options.frameId,
+        options.root,
+      ).catch(() => null);
+      if (framed && !framed.inMainTree) {
+        rowContext = rowContextFromAxNode(
+          framed.node,
+          framed.byId,
+          framed.parentOf,
+          framed.frameId,
+        );
+      } else if (framed && framed.inMainTree) {
+        const target = axNodes.find(
+          (node) => node.backendDOMNodeId === options.root,
+        );
+        if (target) {
+          rowContext = rowContextFromAxNode(target, byId, parentOf, undefined);
+        }
+      }
+    }
+    return {
+      snapshotVersion: 2,
+      rowMatches:
+        rowContext !== undefined && rowContext === options.expectedRowContext,
+    };
+  }
+
   // Convert the AX tree into a plain node tree. Ignored nodes are flattened
   // (children spliced into the parent) unless they carry a name; inline text
   // boxes are dropped because their text is already on the StaticText parent.
@@ -161,7 +377,7 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
     const name = axString(axNode.name);
     const role = printedRole(axRole, insideTable);
     const childInsideTable =
-      insideTable || axRole === "table" || axRole === "grid" || axRole === "treegrid";
+      insideTable || axRole === "table" || axRole === "grid" || axRole === "treegrid" || axRole === "LayoutTable";
     const children = [];
     for (const childId of axNode.childIds || []) {
       const child = byId.get(childId);
@@ -194,6 +410,10 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
   // ambiguity error if several frames contain the same id.
   let subtreeById = byId;
   let subtreeFrameId = null;
+  // A subtree rooted inside a table row does not contain the row itself;
+  // refs inside it still carry that row's fingerprint, or the SDK would
+  // read the missing fingerprint as a recycled row and retire them.
+  let inheritedRowContext;
   if (scope === "subtree") {
     // The SDK names the owning frame (options.frameId) when the root ref
     // comes from an iframe: backendNodeIds are only unique per renderer,
@@ -223,9 +443,21 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
             "EGO_SNAPSHOT_FAILED",
           );
         }
+        inheritedRowContext = rowContextFromAxNode(
+          target,
+          byId,
+          parentOf,
+          undefined,
+        );
         const converted = convert(target, byId, false);
         forest = [{ role: "root", name: "", children: converted }];
       } else {
+        inheritedRowContext = rowContextFromAxNode(
+          framed.node,
+          framed.byId,
+          framed.parentOf,
+          framed.frameId,
+        );
         const converted = convert(framed.node, framed.byId, false);
         walk(converted, (n) => {
           if (n.frameId === undefined) n.frameId = framed.frameId;
@@ -258,6 +490,19 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
         target = found[0].node;
         subtreeById = found[0].byId;
         subtreeFrameId = found[0].frameId;
+        inheritedRowContext = rowContextFromAxNode(
+          target,
+          found[0].byId,
+          found[0].parentOf,
+          found[0].frameId,
+        );
+      } else {
+        inheritedRowContext = rowContextFromAxNode(
+          target,
+          byId,
+          parentOf,
+          undefined,
+        );
       }
       const converted = convert(target, subtreeById, false);
       // Tag refs from a non-main frame so they bind to the right document.
@@ -277,6 +522,9 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
     tree.role = "root";
     forest = [tree];
   }
+
+  // Row fingerprints come from the unpruned tree (see annotateRowContexts).
+  annotateRowContexts(forest, inheritedRowContext);
 
   // Scope filters that keep a node plus its ancestors.
   if (scope === "only_within_viewport") {
@@ -300,6 +548,9 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
   await graftInProcessFrames(transport, sessionId, forest, convert).catch(
     () => {},
   );
+  // Rows inside grafted iframe documents get their fingerprints now that
+  // their content is present.
+  annotateRowContexts(forest, undefined);
   if (options.interactiveOnly) {
     pruneToKeepSet(forest, null, (node) => ACTIONABLE_ROLES.has(node.role));
   }
@@ -314,15 +565,18 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
       typeof node.backendNodeId === "number"
     ) {
       const refId = nextRefId++;
-      refByNode.set(node, refId);
-      refs.push({
+      const ref = {
         refId,
+        index: refs.length,
         backendNodeId: node.backendNodeId,
         role: node.role,
         name: node.name,
         node,
         frameId: node.frameId,
-      });
+        rowContext: node.rowContext,
+      };
+      refByNode.set(node, ref);
+      refs.push(ref);
     }
   });
 
@@ -396,54 +650,130 @@ export async function buildSnapshot(transport, sessionId, options = {}) {
     }
   }
 
-  // Serialize.
-  const lines = ["root"];
-  function render(node, depth) {
-    if (node.role === "root") {
-      for (const child of node.children) render(child, depth);
-      return;
-    }
-    const indent = "  ".repeat(depth);
-    let line = indent + node.role;
-    if (node.name) line += ` "${escapeName(node.name)}"`;
-    const ref = refs.find((entry) => entry.node === node);
-    const marks = [];
-    if (ref) {
-      marks.push(`ref=${ref.refId}`);
-      if (ref.loc) marks.push(`loc=${ref.loc}`);
-      if (ref.url) marks.push(`url=${ref.url}`);
-    }
-    if (marks.length) line += ` [${marks.join(", ")}]`;
-    lines.push(line);
-    for (const child of node.children) render(child, depth + 1);
-  }
-  for (const top of forest) render(top, 1);
+  // The browser's text is final now (protocol 2): compact redundant
+  // containers here, and append the viewport footer the SDK used to add.
+  compactForest(forest);
+  const viewportFooter = options.includeViewportHint
+    ? await viewportOverflowFooter(transport, sessionId)
+    : "";
 
-  let content = lines.join("\n");
-  if (
-    typeof options.maxResultLength === "number" &&
-    options.maxResultLength > 0 &&
-    content.length > options.maxResultLength
-  ) {
-    content = content.slice(0, options.maxResultLength);
+  // Serialize. `idForRef` decides which id each ref prints: the native id,
+  // or the public Page id the SDK stored in the pageRefIds slot.
+  function renderContent(idForRef) {
+    const lines = ["root"];
+    function render(node, depth) {
+      if (node.role === "root") {
+        for (const child of node.children) render(child, depth);
+        return;
+      }
+      const indent = "  ".repeat(depth);
+      let line = indent + node.role;
+      if (node.name) line += ` "${escapeName(node.name)}"`;
+      const ref = refByNode.get(node);
+      const marks = [];
+      if (ref) {
+        marks.push(`ref=${idForRef(ref)}`);
+        if (ref.loc) marks.push(`loc=${ref.loc}`);
+        if (ref.url) marks.push(`url=${ref.url}`);
+      }
+      if (marks.length) line += ` [${marks.join(", ")}]`;
+      lines.push(line);
+      for (const child of node.children) render(child, depth + 1);
+    }
+    for (const top of forest) render(top, 1);
+    let content = lines.join("\n");
+    if (
+      typeof options.maxResultLength === "number" &&
+      options.maxResultLength > 0 &&
+      content.length > options.maxResultLength
+    ) {
+      content = content.slice(0, options.maxResultLength);
+    }
+    if (viewportFooter) content += `\n${viewportFooter}`;
+    return content;
   }
 
-  return {
-    content,
+  const result = {
+    snapshotVersion: 2,
     refs: refs.map((ref) => {
       const out = {
         refId: ref.refId,
         backendNodeId: ref.backendNodeId,
         role: ref.role,
         name: ref.name,
+        // Protocol 2 frame provenance: a main-document ref is 'page' and
+        // carries no frameId; a ref from an iframe document is 'frame'
+        // with that document's frame id (backendNodeIds are only unique
+        // per document).
+        frameProvenance: ref.frameId ? "frame" : "page",
       };
-      if (ref.loc) out.loc = ref.loc;
-      // OOPIF refs carry their document's frame id so the SDK binds actions
-      // to the right frame; backendNodeIds are only unique per document.
       if (ref.frameId) out.frameId = ref.frameId;
+      if (ref.loc) out.loc = ref.loc;
+      if (ref.rowContext) out.rowContext = ref.rowContext;
       return out;
     }),
   };
+  if (options.includeViewportHint) result.viewportHandled = true;
+  if (options.deferRefText && refs.length > 0) result.pageRefIds = null;
+
+  // Lazy content: rendered on first read and cached, so the SDK can store
+  // the public Page ref ids in pageRefIds before the text materializes.
+  // Anything that reads the whole object first (spreading, serializing)
+  // fixes the native ids, exactly as the native binding behaves.
+  let renderedContent;
+  Object.defineProperty(result, "content", {
+    enumerable: true,
+    get() {
+      if (renderedContent === undefined) {
+        const slots = result.pageRefIds;
+        renderedContent = renderContent((ref) => {
+          const slot = slots ? slots[ref.index] : 0;
+          return slot ? slot : ref.refId;
+        });
+      }
+      return renderedContent;
+    },
+  });
+  return result;
+}
+
+/**
+ * The viewport footer for a viewport snapshot whose document continues
+ * above or below the viewport, in the format the SDK used to append
+ * itself. Empty when the viewport already shows the whole document.
+ */
+async function viewportOverflowFooter(transport, sessionId) {
+  try {
+    const evaluated = await transport.call(
+      "Runtime.evaluate",
+      {
+        expression:
+          "({viewportHeight:innerHeight,scrollY:scrollY,pageHeight:document.documentElement.scrollHeight})",
+        returnByValue: true,
+      },
+      sessionId,
+    );
+    const metrics = evaluated && evaluated.result && evaluated.result.value;
+    if (!metrics || typeof metrics !== "object") return "";
+    const { viewportHeight, scrollY, pageHeight } = metrics;
+    if (
+      !Number.isFinite(viewportHeight) ||
+      !Number.isFinite(scrollY) ||
+      !Number.isFinite(pageHeight)
+    ) {
+      return "";
+    }
+    const top = Math.round(scrollY);
+    const viewport = Math.round(viewportHeight);
+    const page = Math.round(pageHeight);
+    const above = top > 1;
+    const below = page - (top + viewport) > 1;
+    if (!above && !below) return "";
+    const where = above && below ? "above and below" : above ? "above" : "below";
+    return `[more content ${where} the viewport: scrollY=${top}, viewport ${viewport} / page ${page} px; scroll or use snapshot({ scope: "full_page" })]`;
+  } catch {
+    return "";
+  }
 }
 
 function walk(nodes, visit) {
@@ -754,6 +1084,17 @@ async function graftInProcessFrames(transport, sessionId, forest, convert) {
   }
 }
 
+/** Index AX nodes by nodeId and record parent links. */
+function indexAxNodes(nodes) {
+  const byId = new Map();
+  const parentOf = new Map();
+  for (const node of nodes) byId.set(node.nodeId, node);
+  for (const node of nodes) {
+    for (const childId of node.childIds || []) parentOf.set(childId, node.nodeId);
+  }
+  return { byId, parentOf };
+}
+
 /**
  * Find an AX node by backendDOMNodeId inside one named frame (the SDK
  * passes options.frameId for subtree roots that live in an iframe).
@@ -796,9 +1137,8 @@ async function findAxNodeInFrame(transport, sessionId, frameId, backendNodeId) {
       const nodes = (axResult && axResult.nodes) || [];
       const node = nodes.find((n) => n.backendDOMNodeId === backendNodeId);
       if (node) {
-        const byId = new Map();
-        for (const n of nodes) byId.set(n.nodeId, n);
-        return { node, byId, frameId };
+        const { byId, parentOf } = indexAxNodes(nodes);
+        return { node, byId, parentOf, frameId };
       }
     } catch {
       // Not an in-process frame (or the frame is gone): try the OOPIF path.
@@ -854,9 +1194,8 @@ async function findAxNodeInFrame(transport, sessionId, frameId, backendNodeId) {
       const nodes = (axResult && axResult.nodes) || [];
       const node = nodes.find((n) => n.backendDOMNodeId === backendNodeId);
       if (!node) return null;
-      const byId = new Map();
-      for (const n of nodes) byId.set(n.nodeId, n);
-      return { node, byId, frameId };
+      const { byId, parentOf } = indexAxNodes(nodes);
+      return { node, byId, parentOf, frameId };
     } catch {
       continue;
     } finally {
@@ -908,9 +1247,8 @@ async function findAxNodeAcrossFrames(transport, sessionId, backendNodeId) {
     const nodes = (axResult && axResult.nodes) || [];
     const node = nodes.find((n) => n.backendDOMNodeId === backendNodeId);
     if (node) {
-      const byId = new Map();
-      for (const n of nodes) byId.set(n.nodeId, n);
-      matches.push({ node, byId, frameId });
+      const { byId, parentOf } = indexAxNodes(nodes);
+      matches.push({ node, byId, parentOf, frameId });
     }
   }
   return matches;

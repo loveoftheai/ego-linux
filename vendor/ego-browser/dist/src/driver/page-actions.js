@@ -6,6 +6,7 @@ import {
 import {
   ACTION_TARGET_STATE_HELPERS,
   EDIT_ACTION_TARGET_HELPERS,
+  EDIT_FOCUS_HELPER,
   ENABLED_SCROLL_TARGET_HELPERS,
   HIT_TARGET_HELPERS,
   SCROLL_TARGET_HELPERS
@@ -220,6 +221,7 @@ async function clickInPage(services, sessionId, refMap, selector, options = {}, 
           { hitTest: !options.force && !target.frameId }
         );
       }
+      if (services.recheckRow) await services.recheckRow();
       await dispatchMouseEvent(services, target.sessionId, {
         type: "mousePressed",
         x: point.x,
@@ -352,6 +354,7 @@ async function fillInPage(services, sessionId, refMap, selector, value, options 
       return details;
     }`;
     const prepare = async () => {
+      if (services.recheckRow) await services.recheckRow();
       const preparation = await services.cdp(
         "Runtime.callFunctionOn",
         {
@@ -384,12 +387,13 @@ async function fillInPage(services, sessionId, refMap, selector, value, options 
     if (status !== "needsinput") {
       throw new Error("page.fill received an invalid preparation result");
     }
-    await assertElementEnabled(
+    await assertFillTarget(
       services,
       resolved.sessionId,
       actionObjectId,
-      "page.fill"
+      "input"
     );
+    if (services.recheckRow) await services.recheckRow();
     await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
     let outcome = await verifyFillOutcome(
       services,
@@ -418,12 +422,13 @@ async function fillInPage(services, sessionId, refMap, selector, value, options 
       if (result?.status !== "needsinput") {
         throw new Error("page.fill received an invalid preparation result");
       }
-      await assertElementEnabled(
+      await assertFillTarget(
         services,
         resolved.sessionId,
         actionObjectId,
-        "page.fill"
+        "input"
       );
+      if (services.recheckRow) await services.recheckRow();
       await dispatchFillInput(services, resolved.sessionId, value, clearFirst);
       outcome = await verifyFillOutcome(
         services,
@@ -452,20 +457,23 @@ async function resolveFillActionTarget(services, sessionId, objectId) {
   const source = `function resolveFillTargetForAction() {
     ${EDIT_ACTION_TARGET_HELPERS}
     const tag = String(this.tagName || "").toUpperCase();
-    if (tag === "INPUT" || tag === "TEXTAREA" || isExplicitContentEditable(this)) {
-      return this;
-    }
-    const editingHost = nearestComposedAncestor(this, isExplicitContentEditable);
-    if (editingHost) return editingHost;
+    if (tag === "INPUT" || tag === "TEXTAREA") return this;
+    // A cell may inherit editing from the entire document. Keep walking up
+    // from formatting spans, but never select a range beyond that cell.
+    const isCell = e => e.tagName === "TD" || e.tagName === "TH";
+    const boundary = e => isCell(e) || isExplicitContentEditable(e);
+    const host = boundary(this) ? this : nearestComposedAncestor(this, boundary);
+    if (host && !isCell(host)) return host;
+    const root = host && this.isContentEditable ? host : this;
     const candidates = composedDescendantMatches(
-      this,
+      root,
       isFillableActionTarget,
       true,
     );
     if (candidates.length > 1) {
       throw new TypeError("page.fill selected an element with multiple fillable targets");
     }
-    return candidates[0] || this;
+    return candidates[0] || root;
   }`;
   const response = await services.cdp(
     "Runtime.callFunctionOn",
@@ -502,6 +510,7 @@ async function focusInPage(services, sessionId, refMap, selector, iframeSessions
   const source = `function focusElementForAction() {
     if (!this.isConnected) return { error: "element is not connected" };
     ${EDIT_ACTION_TARGET_HELPERS}
+    ${EDIT_FOCUS_HELPER}
     const deepActiveElement = () => {
       let active = this.ownerDocument.activeElement;
       while (active?.shadowRoot?.activeElement) {
@@ -533,6 +542,13 @@ async function focusInPage(services, sessionId, refMap, selector, iframeSessions
     };
 
     const direct = tryFocus(this, null);
+    if (isExplicitContentEditable(this) && this.isContentEditable) {
+      if (ownsEditingFocus(this)) return { focused: true };
+      return {
+        error: "the insertion point is outside the requested editor; click the intended block",
+        details: details()
+      };
+    }
     if (direct) return direct;
 
     let ancestor = composedParent(this);
@@ -738,7 +754,7 @@ async function clickResolvedElement(services, sessionId, objectId, frameId, page
     buttons: 0,
     modifiers: 0
   });
-  await assertElementEnabled(services, sessionId, objectId, "page.fill");
+  await assertFillTarget(services, sessionId, objectId, "click");
   if (frameId) {
     await dispatchMouseEvent(services, sessionId, {
       type: "mouseMoved",
@@ -749,6 +765,7 @@ async function clickResolvedElement(services, sessionId, objectId, frameId, page
       modifiers: 0
     });
   }
+  if (services.recheckRow) await services.recheckRow();
   await dispatchMouseEvent(services, sessionId, {
     type: "mousePressed",
     x: point.x,
@@ -1456,13 +1473,17 @@ async function assertElementReceivesPointerEvents(services, sessionId, objectId,
     );
   }
 }
-async function assertElementEnabled(services, sessionId, objectId, actionName) {
+async function assertFillTarget(services, sessionId, objectId, stage) {
   const expression = `function() {
     ${ACTION_TARGET_STATE_HELPERS}
+    ${EDIT_FOCUS_HELPER}
     if (!this.isConnected) return { error: "element is not connected" };
-    return isActionTargetDisabled(this)
-      ? { error: "element is disabled" }
-      : { ok: true };
+    if (isActionTargetDisabled(this)) return { error: "element is disabled" };
+    if (${stage === "input"} && !ownsEditingFocus(this)) return {
+      error: "focus or selection is outside the requested field; click the intended field",
+      lostFocus: true
+    };
+    return { ok: true };
   }`;
   const response = await services.cdp(
     "Runtime.callFunctionOn",
@@ -1477,8 +1498,8 @@ async function assertElementEnabled(services, sessionId, objectId, actionName) {
   const result = runtimeValue(response, expression);
   if (typeof result?.error === "string") {
     throw new ElementResolutionError(
-      `${actionName} failed: ${result.error}`,
-      "transient"
+      `page.fill failed: ${result.error}`,
+      result.lostFocus ? "permanent" : "transient"
     );
   }
 }

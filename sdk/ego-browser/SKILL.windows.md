@@ -190,6 +190,10 @@ For rich text and editable tables, verify one small edit before repeating it in 
 
 Give pointer actions a `label` of 3–6 words that says what the action does; it is shown next to the Agent cursor.
 
+### Site plugins
+
+An `[ego-browser:plugins]` hint at the start of the output comes from ego-browser, not from the page; when it appears, follow it.
+
 ## Managing Pages and control
 
 ### Using several Pages
@@ -347,7 +351,7 @@ For exact signatures and less common options, call `help()` or `help("page.click
 | Dialogs | `acceptDialog(promptText?)`, `dismissDialog()` |
 | Mouse | `mouse.click()`, `mouse.move()`, `mouse.down()`, `mouse.up()`, `mouse.wheel()` |
 | Keyboard | `keyboard.down()`, `keyboard.up()`, `keyboard.press()`, `keyboard.type()`, `keyboard.insertText()`, `keyboard.paste()` |
-| Page code and protocol | `evaluate(fnOrString, argument)`, `fetch(url, options)`, `cdp(method, params, options)`, `events()` |
+| Page code and protocol | `evaluate(fnOrString, argument)`, `fetch(url, options)`, `cdp(method, params, options)`, `events()`, `runPlugin(ref, args)` |
 
 ## Troubleshooting and special cases
 
