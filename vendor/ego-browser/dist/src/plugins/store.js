@@ -59,12 +59,30 @@ function readJsonFile(path) {
     return void 0;
   }
 }
-function writeJsonFile(path, value) {
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+const HELD_OPEN_CODES = /* @__PURE__ */ new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_RETRY_DELAYS_MS = [5, 10, 20, 40, 80, 160, 250, 250, 250, 250];
+function writeJsonFile(path, value, rename = renameSync) {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(value, null, 2)}
 `);
-  renameSync(temporary, path);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rename(temporary, path);
+      return;
+    } catch (error) {
+      const code = error.code;
+      const delay = RENAME_RETRY_DELAYS_MS[attempt];
+      if (!code || !HELD_OPEN_CODES.has(code) || delay === void 0) {
+        rmSync(temporary, { force: true });
+        throw error;
+      }
+      sleepSync(delay);
+    }
+  }
 }
 function readLock() {
   const lock = readJsonFile(pluginPaths().lock);
@@ -112,7 +130,7 @@ function withStoreLock(fn, { waitMs = STORE_LOCK_WAIT_MS } = {}) {
           `the plugin store is locked by another ego-browser process (${path})`
         );
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      sleepSync(25);
     }
   }
   storeLockDepth = 1;

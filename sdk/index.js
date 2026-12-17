@@ -10559,8 +10559,8 @@ const SCROLL_TARGET_FUNCTIONS = `
       };
       // Only pointer-checked, automatic targets can select another point.
       // Explicit offsets, forced actions and scroll-only calls stay unchanged.
-      return target.firstElementChild && typeof avoidNestedAction === "function"
-        ? avoidNestedAction(target, center, best)
+      return typeof avoidBlockedCenter === "function"
+        ? avoidBlockedCenter(target, center, best)
         : center;
     }
     return {
@@ -10887,19 +10887,27 @@ const HIT_TARGET_HELPERS = `
 
     return hitElement;
   }
-  function avoidNestedAction(target, center, bounds) {
-    const nested = interceptingElementAtPoint(target, center);
-    if (!nested || !isSameOrDescendant(nested, target)) return center;
-    // A card's center may land on a separate button or link. Stay in the
-    // same visible fragment and require a hit on the card's own content.
+  function avoidBlockedCenter(target, center, bounds) {
+    if (!interceptingElementAtPoint(target, center)) return center;
+    // A center that still has to scroll into view is hit-tested after the
+    // scroll, so keep it.
+    if (scrollRequestForPoint(target, center)) return center;
+    // The center may land on a separate button or link inside a card, or
+    // under another element that leaves the rest of the target exposed. Stay
+    // in the same visible fragment and require a hit on the target's own
+    // content, so a fully covered target still fails the final hit check.
     const dx = (bounds.right - bounds.left) / 4;
     const dy = (bounds.bottom - bounds.top) / 4;
-    for (const [x,y] of [[-dx,0],[dx,0],[0,-dy],[0,dy]]) {
+    for (const [x,y] of [
+      [-dx,0],[dx,0],[0,-dy],[0,dy],
+      [-1.5*dx,0],[1.5*dx,0],[0,-1.5*dy],[0,1.5*dy],
+      [-dx,-dy],[dx,-dy],[-dx,dy],[dx,dy],
+    ]) {
       const point = { x: center.x + x, y: center.y + y };
       if (isSameOrDescendant(hitElementAtPoint(target, point), target) &&
           !interceptingElementAtPoint(target, point)) return point;
     }
-    return center; // The final hit check rejects the nested control.
+    return center; // The final hit check reports what covers it.
   }
   function accessibleName(element) {
     const labelledBy = String(element?.getAttribute?.("aria-labelledby") || "")
@@ -11014,7 +11022,11 @@ async function resolveElementCenter(cdp, sessionId, refMap, selectorOrRef, ifram
     }
     throw new ElementResolutionError(`Element not found: ${selectorOrRef}`, "transient");
 }
-async function resolveElementObjectId(cdp, sessionId, refMap, selectorOrRef, iframeSessions = new Map(), options = {}) {
+async function resolveElementObjectId(cdp, sessionId, refMap, selectorOrRef, iframeSessions = new Map(), { position, ...rest } = {}) {
+    const options = {
+        ...rest,
+        actionability: actionabilityAtPosition(rest.actionability, position),
+    };
     const refId = parseRef(selectorOrRef);
     if (refId) {
         const entry = refMap.get(refId);
@@ -11862,7 +11874,7 @@ async function roleMatchActionability(cdp, match, actionability) {
             isActionTargetDisabled(this)
           ) return { actionable: false, blocker: "element is disabled" };
           if (${JSON.stringify(actionabilityRequiresPointer(actionability))}) {
-            const point = actionPointForElement(this);
+            const point = ${actionabilityPointJs(actionability, "this")};
             if (!point) {
               return { actionable: false, blocker: "element has no actionable point" };
             }
@@ -12067,7 +12079,7 @@ function buildActionableElementsJs(elementsExpression, actionability) {
                 isActionTargetDisabled(element)
               ) return false;
               if (!${JSON.stringify(actionabilityRequiresPointer(actionability))}) return true;
-              const point = actionPointForElement(element);
+              const point = ${actionabilityPointJs(actionability, "element")};
               if (!point) return false;
               return Boolean(scrollRequestForPoint(element, point)) ||
                 !interceptingElementAtPoint(element, point);
@@ -12102,7 +12114,7 @@ async function firstActionabilityBlocker(cdp, contexts, elementsExpression, acti
               isActionTargetDisabled(element)
             ) return "element is disabled";
             if (!${JSON.stringify(actionabilityRequiresPointer(actionability))}) continue;
-            const point = actionPointForElement(element);
+            const point = ${actionabilityPointJs(actionability, "element")};
             if (!point) return "element has no actionable point";
             if (scrollRequestForPoint(element, point)) continue;
             const interceptor = interceptingElementAtPoint(element, point);
@@ -12195,11 +12207,41 @@ function buildMatchDiagnosticsJs(elementsExpression) {
             return __egoDescribeMatches(${elementsExpression});
           })()`;
 }
+function actionabilityMode(actionability) {
+    return typeof actionability === "object" ? actionability.mode : actionability;
+}
 function actionabilityRequiresEnabled(actionability) {
-    return actionability === "enabled" || actionability === "pointer-enabled";
+    const mode = actionabilityMode(actionability);
+    return mode === "enabled" || mode === "pointer-enabled";
 }
 function actionabilityRequiresPointer(actionability) {
-    return actionability === "pointer" || actionability === "pointer-enabled";
+    const mode = actionabilityMode(actionability);
+    return mode === "pointer" || mode === "pointer-enabled";
+}
+/**
+ * Attach the caller's offset to a pointer check. An offset that is not two
+ * finite numbers is left out: the action rejects it with its own error.
+ */
+function actionabilityAtPosition(actionability, position) {
+    if ((actionability !== "pointer" && actionability !== "pointer-enabled") ||
+        !position ||
+        !Number.isFinite(position.x) ||
+        !Number.isFinite(position.y)) {
+        return actionability;
+    }
+    return {
+        mode: actionability,
+        position: { x: position.x, y: position.y },
+    };
+}
+/**
+ * Browser-side point a pointer check hit-tests. `rect` is the element's
+ * bounding client rect at the call site, as in the action's own point.
+ */
+function actionabilityPointJs(actionability, element) {
+    return typeof actionability === "object"
+        ? `({ x: rect.x + ${actionability.position.x}, y: rect.y + ${actionability.position.y} })`
+        : `actionPointForElement(${element})`;
 }
 function buildLocatorCenterJs(locator) {
     return `(() => {
@@ -15650,6 +15692,7 @@ async function clickInPage(services, sessionId, refMap, selector, options = {}, 
     const target = await resolveElementObjectId(cdpAdapter$2(services), sessionId, refMap, selector, iframeSessions, {
         strict: true,
         actionability: options.force ? "enabled" : "pointer-enabled",
+        position: options.position,
     });
     try {
         // One page round trip computes the action point and verifies that the
@@ -16236,6 +16279,7 @@ async function hoverInPage(services, sessionId, refMap, selector, options = {}, 
     const resolved = await resolveElementObjectId(cdpAdapter$2(services), sessionId, refMap, selector, iframeSessions, {
         strict: true,
         actionability: options.force ? "visible" : "pointer",
+        position: options.position,
     });
     try {
         const point = await resolveElementPoint(services, resolved.sessionId, resolved.objectId, {
@@ -16268,12 +16312,14 @@ async function dragAndDropInPage(services, sessionId, refMap, sourceSelector, ta
     const source = await resolveElementObjectId(cdpAdapter$2(services), sessionId, refMap, sourceSelector, iframeSessions, {
         strict: true,
         actionability: options.force ? "visible" : "pointer",
+        position: options.sourcePosition,
     });
     let target;
     try {
         target = await resolveElementObjectId(cdpAdapter$2(services), sessionId, refMap, targetSelector, iframeSessions, {
             strict: true,
             actionability: options.force ? "visible" : "pointer",
+            position: options.targetPosition,
         });
         const sourcePoint = await resolveElementPoint(services, source.sessionId, source.objectId, {
             position: options.sourcePosition,
@@ -24202,12 +24248,36 @@ function readJsonFile(path) {
         return undefined;
     }
 }
+function sleepSync(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+/**
+ * Windows refuses to rename over a file that another process holds open,
+ * with EPERM, EACCES or EBUSY. Readers here take no lock and hold the file
+ * for well under a millisecond, so the rename is retried for about 1.3 s.
+ */
+const HELD_OPEN_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_RETRY_DELAYS_MS = [5, 10, 20, 40, 80, 160, 250, 250, 250, 250];
 /** Write through a temporary file so a crash never leaves half a JSON file. */
-function writeJsonFile(path, value) {
+function writeJsonFile(path, value, rename = renameSync) {
     mkdirSync(dirname(path), { recursive: true });
     const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
     writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
-    renameSync(temporary, path);
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            rename(temporary, path);
+            return;
+        }
+        catch (error) {
+            const code = error.code;
+            const delay = RENAME_RETRY_DELAYS_MS[attempt];
+            if (!code || !HELD_OPEN_CODES.has(code) || delay === undefined) {
+                rmSync(temporary, { force: true });
+                throw error;
+            }
+            sleepSync(delay);
+        }
+    }
 }
 function readLock() {
     const lock = readJsonFile(pluginPaths().lock);
@@ -24267,7 +24337,7 @@ function withStoreLock(fn, { waitMs = STORE_LOCK_WAIT_MS } = {}) {
             if (Date.now() >= deadline) {
                 throw new Error(`the plugin store is locked by another ego-browser process (${path})`);
             }
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+            sleepSync(25);
         }
     }
     storeLockDepth = 1;
@@ -26493,12 +26563,12 @@ async function profiles() {
  * latter is the agent's own space with control temporarily handed to the user
  * (handoff or GUI takeover). The user-control boundary is enforced at the native
  * bridge when real commands run, not here. The rows below describe what each helper
- * does when the target space is user-owned:
+ * does when the target space is user-owned (a space that does not exist throws
+ * EGO_TASK_SPACE_NOT_FOUND from every helper that looks one up):
  *
  *   createTaskSpace                     -> existing name throws EGO_TASK_SPACE_NAME_IN_USE
  *                                          (never reuses or takes over an existing space)
- *   useTaskSpace                        -> missing space throws EGO_TASK_SPACE_NOT_FOUND;
- *                                          user-owned space throws EGO_TASK_SPACE_INACTIVE
+ *   useTaskSpace                        -> user-owned space throws EGO_TASK_SPACE_INACTIVE
  *   taskSpace / useOrCreateTaskSpace    -> (deprecated compat) by name: throws EGO_TASK_SPACE_NAME_IN_USE;
  *                                          by id: selects it unclaimed (user-control error surfaces)
  *   switchTaskSpace                     -> throws (agent-owned only)
@@ -26595,7 +26665,7 @@ async function resolveTaskSpace(nameOrId, options = {}) {
     const existing = findMatchingTaskSpace(spaces, nameOrId);
     if (!existing) {
         if (typeof nameOrId === "number") {
-            throw new Error(`task space not found: ${nameOrId}`);
+            throw taskSpaceNotFoundError(spaces, nameOrId, op);
         }
         return createTaskSpaceResolution(nameOrId, undefined, {
             select: options.select,
@@ -26692,18 +26762,7 @@ async function useTaskSpace(nameOrId, extra) {
     const spaces = await listTaskSpaces();
     const existing = findMatchingTaskSpace(spaces, nameOrId);
     if (!existing) {
-        const openNames = spaces
-            .filter((space) => isAgentOwned(space.ownership) && space.name)
-            .map((space) => JSON.stringify(space.name));
-        const available = openNames.length > 0
-            ? ` Open Agent task spaces: ${openNames.join(", ")}.`
-            : "";
-        throw buildEgoError({
-            error: `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ` +
-                `useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name)). ` +
-                `If this space existed earlier in the task, do not recreate it on your own — stop and ask the user how to proceed.`,
-            error_code: "EGO_TASK_SPACE_NOT_FOUND",
-        }, "useTaskSpace");
+        throw taskSpaceNotFoundError(spaces, nameOrId, "useTaskSpace");
     }
     if (isAgentOwned(existing.ownership)) {
         return initializeResolvedTaskSpace({
@@ -26831,7 +26890,7 @@ async function completeTaskSpace(nameOrId, options) {
     const spaces = await listTaskSpaces();
     const match = findMatchingTaskSpace(spaces, nameOrId);
     if (!match) {
-        throw new Error(`task space not found: ${nameOrId}`);
+        throw taskSpaceNotFoundError(spaces, nameOrId, "completeTaskSpace");
     }
     if (options.keep) {
         if (match.ownership === "user") {
@@ -26982,8 +27041,28 @@ async function findTaskSpace(nameOrId, op) {
     const spaces = await listTaskSpaces();
     const match = findMatchingTaskSpace(spaces, nameOrId);
     if (!match)
-        throw new Error(`task space not found: ${nameOrId}`);
+        throw taskSpaceNotFoundError(spaces, nameOrId, op);
     return match;
+}
+// Every helper that looks a space up reports a missing one the same way. An
+// agent that gets no code and no next step tends to create a new space, and the
+// user's task then continues in the wrong one.
+function taskSpaceNotFoundError(spaces, nameOrId, op) {
+    const openNames = spaces
+        .filter((space) => isAgentOwned(space.ownership) && space.name)
+        .map((space) => JSON.stringify(space.name));
+    const available = openNames.length > 0
+        ? ` Open Agent task spaces: ${openNames.join(", ")}.`
+        : "";
+    const next = op === "useTaskSpace"
+        ? "useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name))."
+        : "listTaskSpaces() returns every open space, including the user's.";
+    return buildEgoError({
+        error: `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ` +
+            `${next} ` +
+            `If this space existed earlier in the task, do not recreate it on your own — stop and ask the user how to proceed.`,
+        error_code: "EGO_TASK_SPACE_NOT_FOUND",
+    }, op);
 }
 // Reject bad locators before any native call: an unmatched string name falls
 // through to creating a space, so undefined must never reach that branch.

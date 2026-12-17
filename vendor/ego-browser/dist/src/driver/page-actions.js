@@ -143,7 +143,8 @@ async function clickInPage(services, sessionId, refMap, selector, options = {}, 
     iframeSessions,
     {
       strict: true,
-      actionability: options.force ? "enabled" : "pointer-enabled"
+      actionability: options.force ? "enabled" : "pointer-enabled",
+      position: options.position
     }
   );
   try {
@@ -828,7 +829,8 @@ async function hoverInPage(services, sessionId, refMap, selector, options = {}, 
     iframeSessions,
     {
       strict: true,
-      actionability: options.force ? "visible" : "pointer"
+      actionability: options.force ? "visible" : "pointer",
+      position: options.position
     }
   );
   try {
@@ -870,7 +872,8 @@ async function dragAndDropInPage(services, sessionId, refMap, sourceSelector, ta
     iframeSessions,
     {
       strict: true,
-      actionability: options.force ? "visible" : "pointer"
+      actionability: options.force ? "visible" : "pointer",
+      position: options.sourcePosition
     }
   );
   let target;
@@ -883,7 +886,8 @@ async function dragAndDropInPage(services, sessionId, refMap, sourceSelector, ta
       iframeSessions,
       {
         strict: true,
-        actionability: options.force ? "visible" : "pointer"
+        actionability: options.force ? "visible" : "pointer",
+        position: options.targetPosition
       }
     );
     const sourcePoint = await resolveElementPoint(

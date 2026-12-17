@@ -98,7 +98,14 @@ async function resolveElementCenter(cdp, sessionId, refMap, selectorOrRef, ifram
     "transient"
   );
 }
-async function resolveElementObjectId(cdp, sessionId, refMap, selectorOrRef, iframeSessions = /* @__PURE__ */ new Map(), options = {}) {
+async function resolveElementObjectId(cdp, sessionId, refMap, selectorOrRef, iframeSessions = /* @__PURE__ */ new Map(), {
+  position,
+  ...rest
+} = {}) {
+  const options = {
+    ...rest,
+    actionability: actionabilityAtPosition(rest.actionability, position)
+  };
   const refId = parseRef(selectorOrRef);
   if (refId) {
     const entry = refMap.get(refId);
@@ -1249,7 +1256,7 @@ async function roleMatchActionability(cdp, match, actionability) {
             isActionTargetDisabled(this)
           ) return { actionable: false, blocker: "element is disabled" };
           if (${JSON.stringify(actionabilityRequiresPointer(actionability))}) {
-            const point = actionPointForElement(this);
+            const point = ${actionabilityPointJs(actionability, "this")};
             if (!point) {
               return { actionable: false, blocker: "element has no actionable point" };
             }
@@ -1524,7 +1531,7 @@ function buildActionableElementsJs(elementsExpression, actionability) {
                 isActionTargetDisabled(element)
               ) return false;
               if (!${JSON.stringify(actionabilityRequiresPointer(actionability))}) return true;
-              const point = actionPointForElement(element);
+              const point = ${actionabilityPointJs(actionability, "element")};
               if (!point) return false;
               return Boolean(scrollRequestForPoint(element, point)) ||
                 !interceptingElementAtPoint(element, point);
@@ -1562,7 +1569,7 @@ async function firstActionabilityBlocker(cdp, contexts, elementsExpression, acti
               isActionTargetDisabled(element)
             ) return "element is disabled";
             if (!${JSON.stringify(actionabilityRequiresPointer(actionability))}) continue;
-            const point = actionPointForElement(element);
+            const point = ${actionabilityPointJs(actionability, "element")};
             if (!point) return "element has no actionable point";
             if (scrollRequestForPoint(element, point)) continue;
             const interceptor = interceptingElementAtPoint(element, point);
@@ -1672,11 +1679,28 @@ function buildMatchDiagnosticsJs(elementsExpression) {
             return __egoDescribeMatches(${elementsExpression});
           })()`;
 }
+function actionabilityMode(actionability) {
+  return typeof actionability === "object" ? actionability.mode : actionability;
+}
 function actionabilityRequiresEnabled(actionability) {
-  return actionability === "enabled" || actionability === "pointer-enabled";
+  const mode = actionabilityMode(actionability);
+  return mode === "enabled" || mode === "pointer-enabled";
 }
 function actionabilityRequiresPointer(actionability) {
-  return actionability === "pointer" || actionability === "pointer-enabled";
+  const mode = actionabilityMode(actionability);
+  return mode === "pointer" || mode === "pointer-enabled";
+}
+function actionabilityAtPosition(actionability, position) {
+  if (actionability !== "pointer" && actionability !== "pointer-enabled" || !position || !Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+    return actionability;
+  }
+  return {
+    mode: actionability,
+    position: { x: position.x, y: position.y }
+  };
+}
+function actionabilityPointJs(actionability, element) {
+  return typeof actionability === "object" ? `({ x: rect.x + ${actionability.position.x}, y: rect.y + ${actionability.position.y} })` : `actionPointForElement(${element})`;
 }
 function buildLocatorCenterJs(locator) {
   return `(() => {

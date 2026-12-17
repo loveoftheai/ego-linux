@@ -154,7 +154,7 @@ async function resolveTaskSpace(nameOrId, options = {}) {
   const existing = findMatchingTaskSpace(spaces, nameOrId);
   if (!existing) {
     if (typeof nameOrId === "number") {
-      throw new Error(`task space not found: ${nameOrId}`);
+      throw taskSpaceNotFoundError(spaces, nameOrId, op);
     }
     return createTaskSpaceResolution(nameOrId, void 0, {
       select: options.select
@@ -253,15 +253,7 @@ async function useTaskSpace(nameOrId, extra) {
   const spaces = await listTaskSpaces();
   const existing = findMatchingTaskSpace(spaces, nameOrId);
   if (!existing) {
-    const openNames = spaces.filter((space) => isAgentOwned(space.ownership) && space.name).map((space) => JSON.stringify(space.name));
-    const available = openNames.length > 0 ? ` Open Agent task spaces: ${openNames.join(", ")}.` : "";
-    throw buildEgoError(
-      {
-        error: `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name)). If this space existed earlier in the task, do not recreate it on your own \u2014 stop and ask the user how to proceed.`,
-        error_code: "EGO_TASK_SPACE_NOT_FOUND"
-      },
-      "useTaskSpace"
-    );
+    throw taskSpaceNotFoundError(spaces, nameOrId, "useTaskSpace");
   }
   if (isAgentOwned(existing.ownership)) {
     return initializeResolvedTaskSpace({
@@ -377,7 +369,7 @@ async function completeTaskSpace(nameOrId, options) {
   const spaces = await listTaskSpaces();
   const match = findMatchingTaskSpace(spaces, nameOrId);
   if (!match) {
-    throw new Error(`task space not found: ${nameOrId}`);
+    throw taskSpaceNotFoundError(spaces, nameOrId, "completeTaskSpace");
   }
   if (options.keep) {
     if (match.ownership === "user") {
@@ -491,8 +483,20 @@ async function findTaskSpace(nameOrId, op) {
   assertTaskSpaceLocator(op, nameOrId);
   const spaces = await listTaskSpaces();
   const match = findMatchingTaskSpace(spaces, nameOrId);
-  if (!match) throw new Error(`task space not found: ${nameOrId}`);
+  if (!match) throw taskSpaceNotFoundError(spaces, nameOrId, op);
   return match;
+}
+function taskSpaceNotFoundError(spaces, nameOrId, op) {
+  const openNames = spaces.filter((space) => isAgentOwned(space.ownership) && space.name).map((space) => JSON.stringify(space.name));
+  const available = openNames.length > 0 ? ` Open Agent task spaces: ${openNames.join(", ")}.` : "";
+  const next = op === "useTaskSpace" ? "useTaskSpace() only opens an existing space (new tasks start with createTaskSpace(name))." : "listTaskSpaces() returns every open space, including the user's.";
+  return buildEgoError(
+    {
+      error: `Task space ${describeLocator(nameOrId)} was not found (it may have been closed or deleted).${available} ${next} If this space existed earlier in the task, do not recreate it on your own \u2014 stop and ask the user how to proceed.`,
+      error_code: "EGO_TASK_SPACE_NOT_FOUND"
+    },
+    op
+  );
 }
 function assertTaskSpaceLocator(op, nameOrId) {
   if (typeof nameOrId === "number" && Number.isSafeInteger(nameOrId)) return;

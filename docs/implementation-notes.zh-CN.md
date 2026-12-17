@@ -1185,3 +1185,43 @@ Port 侧：
     `2026-12-16-spark-arm-e2e.log`、
     `protocol2-check-2026-12-16-linux22.log`、
     `protocol2-check-2026-12-16-spark-arm.log`。
+
+## 2026-12-17 linux.23：上游 origin/dev c48d0a0——点击命中与 task space 报错统一
+
+- 上游判定：`git fetch origin --tags` 后最新 tag 仍为 `v2.3.1-beta.2`
+  （`a35d507`，linux.22 基线），`origin/main` 仍为 `aa6659c`，但
+  `origin/dev` 已推进到 `c48d0a0`（2026-12-16 18:15，Merge PR #965，
+  基线直系后继 +10 提交）。按既定规则跟 origin/dev，目标取 `c48d0a0`。
+- 上游改动（均为 SDK 内部，绑定层无需改动）：
+  1. 点击命中（PR #965，`9ea63b4`）：click/hover/drag 的指针命中检查
+     跟随调用方的 `position` 偏移（element-resolver 新增
+     `actionabilityAtPosition`）；中心被遮挡的目标改点其暴露部位
+     （action-target `avoidBlockedCenter`，候选点从 4 个扩到 12 个，
+     全遮挡仍由最终命中检查报错）。
+  2. task space 报错统一（PR #966，`73b36ae`）：所有查找入口
+     （resolveTaskSpace 数值 id、completeTaskSpace、findTaskSpace 等）
+     找不到空间时统一抛 `EGO_TASK_SPACE_NOT_FOUND`，带开放空间列表
+     与下一步提示，不再是裸 `task space not found`。
+  3. 插件存储（PR #967，`a5cfb63`）：JSON 原子写 rename 被 Windows
+     读者占用拒绝（EPERM/EACCES/EBUSY）时退避重试约 1.3 秒；同 PR
+     修 Windows 单测。另 Skill/插件版本升 2.3.1（`c7fbed5`）。
+- SDK 源码补丁：七处（page-ledger 实例 id、browser-runtime masking
+  回退 + 下载路由、clipboard Linux transaction + paste、page-keyboard、
+  page-model arm 保护、plugins/background Linux CLI 查找）以
+  `git apply --3way` 从 linux.22 worktree 全量重打，全部干净无冲突；
+  上游未改实例 id 派生。构建产物与 linux.22 的差异恰为预期的 7 个
+  文件（entry SKILL 版本、bundle、action-target、page-actions、
+  element-resolver、helpers、plugins/store）。
+- 验证（双机门禁，staging 树，`EGO_ENABLE_SITE_PLUGINS=1`）：
+  - 本机 x64（Chrome 155.0.8059.84）：`--version` →
+    `0.6.0.16-linux.23`；e2e-3r PASS；快照门禁 15/15、301 assertions
+    （含 environment initialization 前置 24）；官方 e2e 全量
+    **98/98（100%），1570 assertions**（比 linux.22 多 15，来自点击
+    命中用例扩展）；npm test 882 例、881 通过、1 跳过、0 失败
+    （以往的沙盒 DNS 失败本轮未出现）。
+  - Spark ARM（Chrome 153，连续运行 23 天）：e2e-3r PASS；官方 e2e
+    全量 **98/98（100%），1570 assertions**；npm test **882/882**。
+  - 日志：`hidden_files/2026-12-17-linux23-e2e-3r.log`、
+    `e2e-snapshot-2026-12-17-linux23.log`、
+    `2026-12-17-linux23-e2e-full.log`、
+    `npm-test-2026-12-17-linux23.log`、`2026-12-17-spark-arm-e2e.log`。
